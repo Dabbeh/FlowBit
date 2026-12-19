@@ -5,6 +5,7 @@
 
 #include <QMainWindow>
 #include <QSystemTrayIcon>
+#include <memory>
 
 class QCheckBox;
 class QComboBox;
@@ -12,7 +13,6 @@ class QDoubleSpinBox;
 class QFrame;
 class QLabel;
 class QPushButton;
-class QPropertyAnimation;
 class QScrollArea;
 class QShowEvent;
 class QStackedWidget;
@@ -38,6 +38,8 @@ class AppLimitEngine;
 class AppLimiterPage;
 class DiagnosticsPanel;
 class ScheduleCard;
+class SpeedOverlay;
+class ConnectionsPage;
 
 // The "Modern-Retro Obsidian" dashboard, laid out in four zones:
 //
@@ -127,6 +129,8 @@ private slots:
     void onRuleRowChanged();
     void onEvaluate();
     void onThroughput(double downBps, double upBps);
+    void setSpeedOverlayEnabled(bool enabled);
+    void applySpeedOverlay(bool visible);
     void onUsageChanged();
     void onResetCycle();
     void onResetNow();
@@ -156,6 +160,7 @@ private:
     QWidget *buildDashboardPage();
     QWidget *buildSchedulerPage();
     QWidget *buildAppLimiterPage();
+    QWidget *buildConnectionsPage();
     QWidget *buildStatisticsPage();
     QWidget *buildSettingsPage();
 
@@ -331,8 +336,10 @@ private:
     QPushButton *m_schedEmptyAddButton = nullptr;
 
     // -- navigation ---------------------------------------------------------
+    class PageTransition;
     Sidebar *m_sidebar = nullptr;
     QStackedWidget *m_pages = nullptr;
+    PageTransition *m_pageTransition = nullptr;
     QWidget *m_dashboardPage = nullptr;
     QWidget *m_schedulerPage = nullptr;
     QWidget *m_appLimiterPage = nullptr;
@@ -419,6 +426,7 @@ private:
     // global cap stays enforced for everything else.
     AppLimitEngine *m_appLimitEngine = nullptr;
     AppLimiterPage *m_appLimiterPageWidget = nullptr;
+    ConnectionsPage *m_connectionsView = nullptr;
     // Recomputes which per-application rules are active. Schedule windows open and
     // close on wall-clock time, so this is driven by a timer as well as by edits.
     QTimer *m_appLimitTimer = nullptr;
@@ -453,6 +461,9 @@ private:
 
     QSystemTrayIcon *m_tray = nullptr;
     QAction *m_trayEnabledAction = nullptr;
+    QAction *m_trayOverlayAction = nullptr;
+    QCheckBox *m_speedOverlayCheck = nullptr;
+    std::unique_ptr<SpeedOverlay> m_speedOverlay;
 
     QTimer *m_scheduleTimer = nullptr;
     QTimer *m_applyDebounce = nullptr;

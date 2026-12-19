@@ -82,6 +82,15 @@ void drawStatistics(QPainter &p)
     p.drawLine(QPointF(16.5, 19.0), QPointF(16.5, 11.0));
 }
 
+void drawConnections(QPainter &p)
+{
+    p.drawLine(QPointF(7, 10), QPointF(16, 6));
+    p.drawLine(QPointF(7, 14), QPointF(16, 18));
+    p.drawEllipse(QPointF(5, 12), 2.5, 2.5);
+    p.drawEllipse(QPointF(18.5, 5), 2.5, 2.5);
+    p.drawEllipse(QPointF(18.5, 19), 2.5, 2.5);
+}
+
 void drawSettings(QPainter &p)
 {
     // A gear: eight teeth around a ring. Drawn rather than typed, which is the
@@ -154,6 +163,7 @@ void paint(QPainter &painter, Kind kind, const QRectF &rect, const QColor &colou
     case Kind::Limiter:    drawLimiter(painter);    break;
     case Kind::Scheduler:  drawScheduler(painter);  break;
     case Kind::AppLimiter: drawAppLimiter(painter); break;
+    case Kind::Connections: drawConnections(painter); break;
     case Kind::Statistics: drawStatistics(painter); break;
     case Kind::Settings:   drawSettings(painter);   break;
     }

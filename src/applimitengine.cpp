@@ -11,11 +11,17 @@
 #include <QMutexLocker>
 #include <QThread>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <windivert.h>
 #include <iphlpapi.h>
+#include "windowssockettable.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <map>
 #include <vector>
 
@@ -143,15 +149,39 @@ public:
     QVector<AppLimitState> states;
     QString error;
 
-    // tuple -> rule id. Rebuilt as flows appear and as rules change.
+    // UDP flow events and established TCP connections, keyed by packet tuple.
     QHash<FlowTuple, quint64> tupleOwner;
-    // pid -> rule id, so a flow event for a known process is cheap.
-    QHash<quint32, quint64> pidOwner;
+    QHash<FlowTuple, quint64> tcpOwner;
     // rule id -> matched pids, for process counting.
     QHash<quint64, QSet<quint32>> pidsByRule;
 
     // Per-rule buckets, two per rule (one per direction).
     QHash<quint64, std::shared_ptr<Buckets>> buckets;
+
+    struct BackgroundPacket {
+        std::vector<char> bytes;
+        WINDIVERT_ADDRESS address;
+        std::shared_ptr<Buckets> appBucket;
+        bool applyBackgroundCap;
+    };
+
+    struct BackgroundQueue {
+        Pacer pacer{0};
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::deque<BackgroundPacket> packets;
+        size_t bytes = 0;
+        std::thread sender;
+    };
+
+    // Background credit is shared by all TCP connections in each direction.
+    // The receive workers never wait on these buckets, so a bulk transfer
+    // cannot hold up a gameplay packet waiting behind it.
+    BackgroundQueue backgroundIn;
+    BackgroundQueue backgroundOut;
+    QSet<FlowTuple> backgroundTcp;
+    quint64 priorityRuleId = 0;
+    quint64 rulesRevision = 0;
 
     void *flowHandle = nullptr;
 
@@ -186,7 +216,7 @@ public:
     Attribution attribution = Attribution::None;
     QString attributionNote;   // shown in the UI, empty when the flow layer works
 
-    void pollAttribution();
+    void pollAttribution(AppLimitEngine *engine);
 
     ~Impl() { shutdown(); }
 
@@ -197,7 +227,6 @@ public:
     // that no longer limit anything. Called on the GUI thread.
     void reevaluate();
 
-    quint64 ruleIdForPid(quint32 pid, const QString &path);
     void clearAttribution();
 };
 
@@ -205,19 +234,11 @@ void AppLimitEngine::Impl::shutdown()
 {
     stop.store(true);
 
-    // Closing the handles makes the workers' blocking receives fail, which is the
-    // only way to unblock them promptly.
-    if (netHandleIn) {
-        WinDivertClose(static_cast<HANDLE>(netHandleIn));
-        netHandleIn = nullptr;
-    }
-    if (netHandleOut) {
-        WinDivertClose(static_cast<HANDLE>(netHandleOut));
-        netHandleOut = nullptr;
-    }
-    if (flowHandle) {
-        WinDivertClose(static_cast<HANDLE>(flowHandle));
-        flowHandle = nullptr;
+    // Stop receiving new traffic, but keep injection available until the
+    // workers have forwarded the packets they already hold.
+    for (void *handle : {netHandleIn, netHandleOut, flowHandle}) {
+        if (handle)
+            WinDivertShutdown(static_cast<HANDLE>(handle), WINDIVERT_SHUTDOWN_RECV);
     }
 
     if (flowThread.joinable())
@@ -229,13 +250,29 @@ void AppLimitEngine::Impl::shutdown()
     if (tableThread.joinable())
         tableThread.join();
 
+    for (auto *queue : {&backgroundIn, &backgroundOut}) {
+        {
+            std::lock_guard<std::mutex> lock(queue->mutex);
+            queue->ready.notify_one();
+        }
+        if (queue->sender.joinable())
+            queue->sender.join();
+    }
+
+    for (void **handle : {&netHandleIn, &netHandleOut, &flowHandle}) {
+        if (*handle)
+            WinDivertClose(static_cast<HANDLE>(*handle));
+        *handle = nullptr;
+    }
+
     stop.store(false);
 }
 
 bool AppLimitEngine::Impl::startup(QString *why)
 {
     // Try the flow layer first: it gives instant, event-driven attribution.
-    flowHandle = WinDivertOpen("true", WINDIVERT_LAYER_FLOW, 100, 0);
+    flowHandle = WinDivertOpen("protocol == 17", WINDIVERT_LAYER_FLOW, 100,
+        WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY);
     if (flowHandle == INVALID_HANDLE_VALUE) {
         flowHandle = nullptr;
         const DWORD flowErr = GetLastError();
@@ -243,10 +280,9 @@ bool AppLimitEngine::Impl::startup(QString *why)
         // packet path (NETWORK layer) is what actually paces traffic.
         attribution = Attribution::TablePoll;
         attributionNote = QStringLiteral(
-            "Attribution by connection-table polling: this Windows build does not "
-            "expose the driver's flow layer (error %1), so per-application matches "
-            "are refreshed every %2 ms instead of live.")
-            .arg(flowErr).arg(400);
+            "TCP connection tracking is available. UDP flow tracking is unavailable "
+            "(driver error %1).")
+            .arg(flowErr);
     } else {
         attribution = Attribution::FlowLayer;
         attributionNote.clear();
@@ -343,144 +379,113 @@ bool AppLimitEngine::Impl::startup(QString *why)
     return true;
 }
 
-void AppLimitEngine::Impl::pollAttribution()
+void AppLimitEngine::Impl::pollAttribution(AppLimitEngine *engine)
 {
-    // Rebuild tuple -> rule ownership from the live connection tables. The whole
-    // map is replaced each pass, so a closed or reused connection cannot keep
-    // stale ownership (the failure mode the flow-layer version had to handle with
-    // DELETED events).
     while (!stop.load()) {
-        // Sleep in small slices so shutdown stays prompt.
-        for (int i = 0; i < 8 && !stop.load(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (stop.load())
-            break;
+        QVector<AppRule> snapshot;
+        quint64 revision;
+        {
+            QMutexLocker lock(&mutex);
+            snapshot = rules;
+            revision = rulesRevision;
+        }
+
+        // Use the foreground executable to activate the cap. Unknown or newly
+        // opened connections pass through until Windows identifies their owner.
+        int focusedRule = -1;
+        if (std::any_of(snapshot.cbegin(), snapshot.cend(), [](const AppRule &rule) {
+                return rule.enabled && rule.gamePriority
+                    && (rule.backgroundDown > 0 || rule.backgroundUp > 0);
+            })) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+            focusedRule = priorityRuleForPath(snapshot, imagePathOf(pid));
+            if (focusedRule >= 0 && snapshot[focusedRule].backgroundDown == 0
+                && snapshot[focusedRule].backgroundUp == 0)
+                focusedRule = -1;
+        }
 
         QHash<FlowTuple, quint64> next;
         QHash<quint64, QSet<quint32>> pids;
-
-        // ---- TCP ----
-        DWORD size = 0;
-        if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
-            == ERROR_INSUFFICIENT_BUFFER) {
-            std::vector<BYTE> buf(size);
-            if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
-                                    TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-                const DWORD count = *reinterpret_cast<DWORD *>(buf.data());
-                const auto *rows = reinterpret_cast<const MIB_TCPROW_OWNER_PID *>(
-                    buf.data() + 4);
-                for (DWORD i = 0; i < count; ++i) {
-                    const MIB_TCPROW_OWNER_PID &r = rows[i];
-                    if (r.dwState != 5)   // ESTABLISHED only
-                        continue;
-                    const QString path = imagePathOf(r.dwOwningPid);
-                    if (path.isEmpty())
-                        continue;
-                    const quint64 id = ruleIdForPid(r.dwOwningPid, path);
-                    if (id == 0)
-                        continue;
-                    // Table rows are always local -> remote, so the outbound
-                    // normalisation applies and both directions match the key.
-                    const FlowTuple t = normaliseTuple(
-                        r.dwLocalAddr, ntohs(quint16(r.dwLocalPort)), r.dwRemoteAddr,
-                        ntohs(quint16(r.dwRemotePort)), 6, true);
-                    next.insert(t, id);
-                    pids[id].insert(r.dwOwningPid);
-                }
+        QSet<FlowTuple> background;
+        struct ProcessMatch { int rule; bool known; };
+        QHash<DWORD, ProcessMatch> matches;
+        const auto record = [&](DWORD pid, const FlowTuple &key) {
+            auto found = matches.constFind(pid);
+            if (found == matches.constEnd()) {
+                const QString path = imagePathOf(pid);
+                const int index = path.isEmpty() ? -1
+                    : matchRuleByPath(snapshot, path, QFileInfo(path).fileName());
+                matches.insert(pid, {index, !path.isEmpty()});
+                found = matches.constFind(pid);
             }
-        }
-
-        // ---- UDP ----
-        size = 0;
-        if (GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0)
-            == ERROR_INSUFFICIENT_BUFFER) {
-            std::vector<BYTE> buf(size);
-            if (GetExtendedUdpTable(buf.data(), &size, FALSE, AF_INET,
-                                    UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
-                const DWORD count = *reinterpret_cast<DWORD *>(buf.data());
-                const auto *rows = reinterpret_cast<const MIB_UDPROW_OWNER_PID *>(
-                    buf.data() + 4);
-                for (DWORD i = 0; i < count; ++i) {
-                    const MIB_UDPROW_OWNER_PID &r = rows[i];
-                    const QString path = imagePathOf(r.dwOwningPid);
-                    if (path.isEmpty())
-                        continue;
-                    const quint64 id = ruleIdForPid(r.dwOwningPid, path);
-                    if (id == 0)
-                        continue;
-                    pids[id].insert(r.dwOwningPid);
-                    // A UDP socket has no remote endpoint until it is connected;
-                    // paced UDP is matched by the packet worker's tuple, which is
-                    // built from the packet itself, so only the pid map is needed
-                    // for the wildcard case.
-                }
+            const int index = found->rule;
+            if (index >= 0) {
+                const AppRule &rule = snapshot[index];
+                next.insert(key, rule.id);
+                pids[rule.id].insert(pid);
+                if (rule.enabled && rule.gamePriority)
+                    return;
             }
-        }
+            if (focusedRule >= 0 && found->known)
+                background.insert(key);
+        };
 
+        bool ready = false;
+        if (!snapshot.isEmpty()) {
+            const bool ipv4Ready = visitTcpTable<MIB_TCPTABLE_OWNER_PID>(AF_INET, [&](const auto &row) {
+                record(row.dwOwningPid, normaliseTuple(row.dwLocalAddr,
+                    ntohs(quint16(row.dwLocalPort)), row.dwRemoteAddr,
+                    ntohs(quint16(row.dwRemotePort)), IPPROTO_TCP, true));
+            });
+            const bool ipv6Ready = visitTcpTable<MIB_TCP6TABLE_OWNER_PID>(AF_INET6, [&](const auto &row) {
+                // A scoped IPv6 address can exist on several interfaces. The
+                // packet tuple does not carry a scope, so leave those alone.
+                if (row.dwLocalScopeId || row.dwRemoteScopeId)
+                    return;
+                quint32 local[4], remote[4];
+                std::memcpy(local, row.ucLocalAddr, sizeof(local));
+                std::memcpy(remote, row.ucRemoteAddr, sizeof(remote));
+                record(row.dwOwningPid, normaliseV6Tuple(local, ntohs(quint16(row.dwLocalPort)),
+                    remote, ntohs(quint16(row.dwRemotePort)), IPPROTO_TCP, true));
+            });
+            ready = ipv4Ready && ipv6Ready;
+        }
+        bool changed = false;
         {
             QMutexLocker lock(&mutex);
             if (stop.load())
                 break;
-            tupleOwner = next;
-            pidsByRule = pids;
+            if (revision == rulesRevision) {
+                tcpOwner = std::move(next);
+                pidsByRule = std::move(pids);
+                const AppRule *focused = ready && focusedRule >= 0 ? &snapshot[focusedRule] : nullptr;
+                const quint64 nextId = focused ? focused->id : 0;
+                changed = nextId != priorityRuleId;
+                priorityRuleId = nextId;
+                backgroundTcp = focused ? std::move(background) : QSet<FlowTuple>{};
+                backgroundIn.pacer.setRate(focused ? focused->backgroundDown : 0);
+                backgroundOut.pacer.setRate(focused ? focused->backgroundUp : 0);
+            }
         }
+        if (changed)
+            QMetaObject::invokeMethod(engine, [engine] { emit engine->stateChanged(); },
+                                      Qt::QueuedConnection);
+
+        for (int i = 0; i < 8 && !stop.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
-
 void AppLimitEngine::Impl::clearAttribution()
 {
     QMutexLocker lock(&mutex);
     tupleOwner.clear();
-    pidOwner.clear();
+    tcpOwner.clear();
     pidsByRule.clear();
-}
-
-quint64 AppLimitEngine::Impl::ruleIdForPid(quint32 pid, const QString &path)
-{
-    const QString full = canonical(path);
-    const QString exe = QFileInfo(full).fileName();
-
-    QMutexLocker lock(&mutex);
-
-    // Schedule-aware attribution.
-    //
-    // states[] records, per rule, whether its window covers "now"; the 1-second
-    // tick keeps it current. A rule that has left the active set must NOT be
-    // attributed: the connection-table poller runs every ~400 ms and would
-    // otherwise re-attach flows to an expired rule indefinitely — which is what
-    // made a limit persist after its window ended (the reported schedule defect).
-    //
-    // activeVerdict: 1 = active, 0 = inactive, -1 = no state row yet. "Unknown"
-    // counts as active so a brand-new rule works for its first second.
-    auto activeVerdict = [&](quint64 id) -> int {
-        for (const AppLimitState &s : states) {
-            if (s.ruleId == id)
-                return s.active ? 1 : 0;
-        }
-        return -1;
-    };
-
-    // Already known: the common case once an application is running. The cached
-    // answer must still respect the schedule, or an expired window would keep
-    // limiting traffic forever.
-    const auto known = pidOwner.constFind(pid);
-    if (known != pidOwner.constEnd()) {
-        if (activeVerdict(known.value()) == 0)
-            return 0;
-        return known.value();
-    }
-
-    const int idx = matchRuleByPath(rules, full, exe);
-    if (idx < 0)
-        return 0;
-
-    const quint64 id = rules.at(idx).id;
-    if (activeVerdict(id) == 0)
-        return 0;
-
-    pidOwner.insert(pid, id);
-    pidsByRule[id].insert(pid);
-    return id;
+    backgroundTcp.clear();
+    priorityRuleId = 0;
+    backgroundIn.pacer.setRate(0);
+    backgroundOut.pacer.setRate(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +599,23 @@ static quint32 mappedV4ToDword(const quint32 words[4], bool *ok)
     return 0;
 }
 
+FlowTuple AppLimitEngine::normaliseDriverFlow(const quint32 localHost[4], quint16 localPort,
+                                            const quint32 remoteHost[4], quint16 remotePort,
+                                            quint8 protocol)
+{
+    // FLOW addresses are in WinDivert's host order. Packet and table
+    // addresses use network order, including for mapped IPv4 addresses.
+    quint32 localAddr[4], remoteAddr[4];
+    WinDivertHelperHtonIPv6Address(localHost, localAddr);
+    WinDivertHelperHtonIPv6Address(remoteHost, remoteAddr);
+    bool localV4 = false, remoteV4 = false;
+    const quint32 local = mappedV4ToDword(localAddr, &localV4);
+    const quint32 remote = mappedV4ToDword(remoteAddr, &remoteV4);
+    if (localV4 && remoteV4)
+        return normaliseTuple(local, localPort, remote, remotePort, protocol, true);
+    return normaliseV6Tuple(localAddr, localPort, remoteAddr, remotePort, protocol, true);
+}
+
 int AppLimitEngine::matchRuleByPath(const QVector<AppRule> &rules, const QString &path,
                                     const QString &exe)
 {
@@ -623,6 +645,14 @@ int AppLimitEngine::matchRuleByPath(const QVector<AppRule> &rules, const QString
     }
 
     return -1;
+}
+
+int AppLimitEngine::priorityRuleForPath(const QVector<AppRule> &rules, const QString &path)
+{
+    if (path.isEmpty())
+        return -1;
+    const int index = matchRuleByPath(rules, path, QFileInfo(path).fileName());
+    return index >= 0 && rules[index].enabled && rules[index].gamePriority ? index : -1;
 }
 
 int AppLimitEngine::activeWindow(const AppRule &rule, const QDateTime &now, bool *outAlwaysOn)
@@ -760,8 +790,12 @@ void AppLimitEngine::Impl::reevaluate()
     for (auto it = buckets.begin(); it != buckets.end();) {
         if (keep.contains(it.key()))
             ++it;
-        else
+        else {
+            // A background packet can still hold a reference while a rule expires.
+            it.value()->down.setRate(0);
+            it.value()->up.setRate(0);
             it = buckets.erase(it);
+        }
     }
     for (quint64 id : keep) {
         if (!buckets.contains(id))
@@ -773,12 +807,33 @@ void AppLimitEngine::setRules(const QVector<AppRule> &rules)
 {
     {
         QMutexLocker lock(&m_impl->mutex);
+        QSet<quint64> unchanged;
+        for (const AppRule &old : std::as_const(m_impl->rules)) {
+            const int index = matchRuleByPath(rules, old.path, old.exe);
+            if (index >= 0 && rules[index].id == old.id
+                && rules[index].path == old.path && rules[index].exe == old.exe)
+                unchanged.insert(old.id);
+        }
+        for (auto it = m_impl->tupleOwner.begin(); it != m_impl->tupleOwner.end();) {
+            if (!unchanged.contains(it.value()))
+                it = m_impl->tupleOwner.erase(it);
+            else
+                ++it;
+        }
+        for (auto it = m_impl->tcpOwner.begin(); it != m_impl->tcpOwner.end();) {
+            if (!unchanged.contains(it.value()))
+                it = m_impl->tcpOwner.erase(it);
+            else
+                ++it;
+        }
         m_impl->rules = rules;
+        ++m_impl->rulesRevision;
+        m_impl->backgroundTcp.clear();
+        m_impl->priorityRuleId = 0;
+        m_impl->backgroundIn.pacer.setRate(0);
+        m_impl->backgroundOut.pacer.setRate(0);
     }
 
-    // Attribution depends on the rule set, so it is rebuilt rather than patched:
-    // a rule that was edited must stop owning the tuples it claimed before.
-    m_impl->clearAttribution();
     m_impl->reevaluate();
     // The re-evaluated rates reach the token buckets immediately: without this a
     // running engine kept applying the PREVIOUS rule's rate until the next
@@ -847,93 +902,39 @@ void AppLimitEngine::setEnabled(bool enabled)
 
         // Attribution worker: the flow layer when the driver exposes it, table
         // polling otherwise (see Attribution).
-        if (m_impl->attribution == Impl::Attribution::TablePoll)
-            m_impl->tableThread = std::thread([impl] { impl->pollAttribution(); });
+        m_impl->tableThread = std::thread([this, impl] { impl->pollAttribution(this); });
 
-        // ---- flow worker: attributes processes to rules -------------------
-        // Runs only when the flow handle exists; with table polling there is no
-        // flow handle to receive from.
-        m_impl->flowThread = std::thread([this, impl] {
-            std::vector<char> buffer(kMaxPacket);
-            while (!impl->stop.load()) {
-                if (!impl->flowHandle) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    continue;
-                }
-                UINT recvLen = 0;
-                WINDIVERT_ADDRESS addr{};
-                if (!WinDivertRecv(static_cast<HANDLE>(impl->flowHandle), buffer.data(),
-                                   UINT(buffer.size()), &recvLen, &addr)) {
-                    if (GetLastError() == ERROR_NO_DATA)
-                        continue;
-                    break;
-                }
-
-                if (addr.Layer == WINDIVERT_LAYER_FLOW) {
-                    const WINDIVERT_DATA_FLOW &f = addr.Flow;
-
-                    // The same 5-tuple arrives with an ESTABLISHED event when the
-                    // flow opens and a DELETED event when it closes. Ignoring the
-                    // deleted side would let stale tuples accumulate forever and
-                    // later attribute a REUSED tuple (another process, same
-                    // ports) to the wrong application.
-                    const bool flowDeleted =
-                        (addr.Event == WINDIVERT_EVENT_FLOW_DELETED);
-
-                    // FLOW-layer v4 addresses arrive as IPv4-mapped IPv6
-                    // (::ffff:A.B.C.D); map them back so v4 flow records and v4
-                    // packet keys agree. Real v6 keeps all four words.
-                    bool v4 = false;
-                    const quint32 localV4 = mappedV4ToDword(f.LocalAddr, &v4);
-                    bool v4r = false;
-                    const quint32 remV4 = mappedV4ToDword(f.RemoteAddr, &v4r);
-
-                    if (flowDeleted) {
-                        FlowTuple t;
-                        if (v4 && v4r) {
-                            t = normaliseTuple(localV4, f.LocalPort, remV4, f.RemotePort,
-                                               f.Protocol, true);
-                        } else {
-                            t = normaliseV6Tuple(f.LocalAddr, f.LocalPort, f.RemoteAddr,
-                                                 f.RemotePort, f.Protocol, true);
-                        }
-                        t.protocol = f.Protocol;
+        // FLOW events describe UDP peers; they are observations, not packets
+        // to re-inject. TCP is seeded from the connection tables above.
+        if (impl->flowHandle) {
+            const HANDLE flow = static_cast<HANDLE>(impl->flowHandle);
+            impl->flowThread = std::thread([impl, flow] {
+                while (!impl->stop.load()) {
+                    WINDIVERT_ADDRESS address{};
+                    if (!WinDivertRecv(flow, nullptr, 0, nullptr, &address))
+                        break;
+                    const auto &event = address.Flow;
+                    const FlowTuple key = normaliseDriverFlow(event.LocalAddr, event.LocalPort,
+                        event.RemoteAddr, event.RemotePort, event.Protocol);
+                    if (address.Event == WINDIVERT_EVENT_FLOW_DELETED) {
                         QMutexLocker lock(&impl->mutex);
-                        impl->tupleOwner.remove(t);
-                    } else {
-                        const QString path = imagePathOf(f.ProcessId);
-                        if (!path.isEmpty()) {
-                            const quint64 id = impl->ruleIdForPid(f.ProcessId, path);
-                            if (id != 0) {
-                                FlowTuple t;
-                                if (v4 && v4r) {
-                                    t = normaliseTuple(localV4, f.LocalPort, remV4,
-                                                       f.RemotePort, f.Protocol, true);
-                                } else {
-                                    t = normaliseV6Tuple(f.LocalAddr, f.LocalPort,
-                                                         f.RemoteAddr, f.RemotePort,
-                                                         f.Protocol, true);
-                                }
-                                t.protocol = f.Protocol;
-                                QMutexLocker lock(&impl->mutex);
-                                impl->tupleOwner.insert(t, id);
-                            }
-                        }
+                        impl->tupleOwner.remove(key);
+                        continue;
                     }
+                    const QString path = imagePathOf(event.ProcessId);
+                    if (path.isEmpty())
+                        continue;
+                    QMutexLocker lock(&impl->mutex);
+                    const int index = matchRuleByPath(impl->rules, path, QFileInfo(path).fileName());
+                    constexpr qsizetype maxObservedFlows = 4096;
+                    if (index >= 0 && (impl->tupleOwner.size() < maxObservedFlows
+                                      || impl->tupleOwner.contains(key)))
+                        impl->tupleOwner.insert(key, impl->rules[index].id);
                 }
-
-                // Flow events MUST be re-injected or the network stack stalls, so a failure is
-                // counted rather than swallowed - see injectOrCount().
-                if (!injectOrCount(static_cast<HANDLE>(impl->flowHandle), buffer.data(), recvLen,
-                                   &addr, &m_injectFailures)) {
-                    const quint64 lost = m_injectFailures.load();
-                    if (lost == 1 || lost % 1000 == 0)
-                        qWarning("Flowbit: could not re-inject a flow event (%llu lost)",
-                                 static_cast<unsigned long long>(lost));
-                }
-            }
-        });
-
+                QMutexLocker lock(&impl->mutex);
+                impl->tupleOwner.clear();
+            });
+        }
         // ---- network workers: one per direction, each pacing only ----------
         //
         // Splitting these is the fix for "a download limit also limits upload".
@@ -950,32 +951,77 @@ void AppLimitEngine::setEnabled(bool enabled)
         const auto startPacketWorker = [this, impl](bool outbound) {
             void *handle = outbound ? impl->netHandleOut : impl->netHandleIn;
             std::thread &slot = outbound ? impl->netThreadOut : impl->netThreadIn;
+            auto &background = outbound ? impl->backgroundOut : impl->backgroundIn;
+            const auto forward = [this, impl, outbound, handle](char *data, UINT length,
+                WINDIVERT_ADDRESS &address, const std::shared_ptr<Buckets> &bucket) {
+                if (bucket && !impl->stop.load()) {
+                    Pacer &pacer = outbound ? bucket->up : bucket->down;
+                    if (pacer.rate() > 0) {
+                        pacer.waitFor(length, impl->stop);
+                        if (outbound) {
+                            bucket->bytesUp.fetch_add(length);
+                            m_pacedUp.fetch_add(1);
+                        } else {
+                            bucket->bytesDown.fetch_add(length);
+                            m_pacedDown.fetch_add(1);
+                        }
+                    }
+                }
+                if (!injectOrCount(static_cast<HANDLE>(handle), data, length,
+                                   &address, &m_injectFailures)) {
+                    const quint64 lost = m_injectFailures.load();
+                    if (lost == 1 || lost % 1000 == 0)
+                        qWarning("Flowbit: could not re-inject a shaped packet (%llu lost)",
+                                 static_cast<unsigned long long>(lost));
+                }
+            };
 
-            slot = std::thread([this, impl, outbound, handle] {
-                std::vector<char> buffer(kMaxPacket);
-                while (!impl->stop.load()) {
-                    if (!handle)
+            background.sender = std::thread([impl, &background, forward] {
+                for (;;) {
+                    std::unique_lock<std::mutex> lock(background.mutex);
+                    background.ready.wait(lock, [&] {
+                        return impl->stop.load() || !background.packets.empty();
+                    });
+                    if (background.packets.empty())
                         break;
+                    auto packet = std::move(background.packets.front());
+                    background.packets.pop_front();
+                    background.bytes -= packet.bytes.size();
+                    lock.unlock();
 
+                    if (packet.applyBackgroundCap && !impl->stop.load())
+                        background.pacer.waitFor(packet.bytes.size(), impl->stop);
+                    forward(packet.bytes.data(), UINT(packet.bytes.size()), packet.address,
+                            packet.appBucket);
+                }
+            });
+
+            slot = std::thread([impl, outbound, handle, &background, forward] {
+                std::vector<char> buffer(kMaxPacket);
+                for (;;) {
                     UINT recvLen = 0;
                     WINDIVERT_ADDRESS addr{};
                     if (!WinDivertRecv(static_cast<HANDLE>(handle), buffer.data(),
                                        UINT(buffer.size()), &recvLen, &addr)) {
-                        if (GetLastError() == ERROR_NO_DATA)
+                        if (GetLastError() == ERROR_NO_DATA && !impl->stop.load())
                             continue;
                         break;
                     }
 
                     std::shared_ptr<Buckets> bucket;
+                    bool backgroundCap = false;
+                    bool queuePacket = false;
 
                     PWINDIVERT_IPHDR ip = nullptr;
                     PWINDIVERT_IPV6HDR ip6 = nullptr;
                     PWINDIVERT_TCPHDR tcp = nullptr;
                     PWINDIVERT_UDPHDR udp = nullptr;
                     UINT8 protocol = 0;
+                    UINT payloadLen = 0;
 
-                    if (WinDivertHelperParsePacket(buffer.data(), recvLen, &ip, &ip6, &protocol,
-                                                   nullptr, nullptr, &tcp, &udp, nullptr, nullptr,
+                    if (!impl->stop.load()
+                        && WinDivertHelperParsePacket(buffer.data(), recvLen, &ip, &ip6, &protocol,
+                                                   nullptr, nullptr, &tcp, &udp, nullptr, &payloadLen,
                                                    nullptr, nullptr)) {
                         quint16 sport = 0;
                         quint16 dport = 0;
@@ -1003,37 +1049,38 @@ void AppLimitEngine::setEnabled(bool enabled)
                         }
 
                         QMutexLocker lock(&impl->mutex);
-                        const auto it = impl->tupleOwner.constFind(key);
-                        if (it != impl->tupleOwner.constEnd()) {
-                            const auto b = impl->buckets.constFind(it.value());
-                            if (b != impl->buckets.constEnd())
-                                bucket = b.value();
+                        const quint64 owner = tcp ? impl->tcpOwner.value(key)
+                                                  : impl->tupleOwner.value(key);
+                        bucket = impl->buckets.value(owner);
+                        if (impl->priorityRuleId != 0) {
+                            backgroundCap = tcp && payloadLen > 0 && !addr.Loopback
+                                && impl->backgroundTcp.contains(key) && background.pacer.rate() > 0;
+                            // Other explicit app caps also use the background worker
+                            // while gaming, so their waits cannot delay game packets.
+                            queuePacket = backgroundCap || (bucket && owner != impl->priorityRuleId
+                                && (outbound ? bucket->up : bucket->down).rate() > 0);
                         }
                     }
 
-                    // Only this handle's own direction is paced, so the two buckets are
-                    // never consulted from the same thread.
-                    if (bucket) {
-                        Pacer &pacer = outbound ? bucket->up : bucket->down;
-                        if (pacer.rate() > 0) {
-                            pacer.waitFor(recvLen, impl->stop);
-                            if (outbound) {
-                                bucket->bytesUp.fetch_add(recvLen);
-                                m_pacedUp.fetch_add(1);
-                            } else {
-                                bucket->bytesDown.fetch_add(recvLen);
-                                m_pacedDown.fetch_add(1);
+                    if (queuePacket) {
+                        std::lock_guard<std::mutex> lock(background.mutex);
+                        if (!impl->stop.load()) {
+                            // Bound the backlog under saturation. Excess background
+                            // packets are dropped so TCP backs off without filling
+                            // the queue used by gameplay traffic.
+                            constexpr size_t maxBytes = 256 * 1024;
+                            constexpr size_t maxPackets = 256;
+                            if (background.bytes + recvLen <= maxBytes
+                                && background.packets.size() < maxPackets) {
+                                background.packets.push_back({{buffer.begin(), buffer.begin() + recvLen},
+                                    addr, std::move(bucket), backgroundCap});
+                                background.bytes += recvLen;
+                                background.ready.notify_one();
                             }
+                            continue;
                         }
                     }
-
-                    if (!injectOrCount(static_cast<HANDLE>(handle), buffer.data(), recvLen,
-                                       &addr, &m_injectFailures)) {
-                        const quint64 lost = m_injectFailures.load();
-                        if (lost == 1 || lost % 1000 == 0)
-                            qWarning("Flowbit: could not re-inject a shaped packet (%llu lost)",
-                                     static_cast<unsigned long long>(lost));
-                    }
+                    forward(buffer.data(), recvLen, addr, bucket);
                 }
             });
         };
@@ -1064,7 +1111,12 @@ QString AppLimitEngine::errorString() const
 QVector<AppLimitState> AppLimitEngine::states() const
 {
     QMutexLocker lock(&m_impl->mutex);
-    return m_impl->states;
+    auto states = m_impl->states;
+    if (m_impl->priorityRuleId != 0) {
+        for (auto &state : states)
+            state.priorityActive = state.ruleId == m_impl->priorityRuleId;
+    }
+    return states;
 }
 
 QVector<AppLimitEngine::LiveApp> AppLimitEngine::liveApps() const

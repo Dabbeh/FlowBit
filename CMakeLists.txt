@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.19)
 
 project(Flowbit
-    VERSION 1.0.4
+    VERSION 1.0.5
     DESCRIPTION "System-wide and per-application bandwidth limiter with schedules, live monitoring and diagnostics"
     LANGUAGES CXX RC)
 
@@ -87,6 +87,7 @@ add_executable(Flowbit WIN32
     src/settingsstore.h
     src/settingsstore.cpp
     src/speedmonitor.h
+    src/speedoverlay.h
     src/speedmonitor.cpp
     src/units.h
     src/units.cpp
@@ -128,6 +129,9 @@ add_executable(Flowbit WIN32
     src/applimitengine.cpp
     src/applimiterpage.h
     src/applimiterpage.cpp
+    src/connectionspage.h
+    src/connectionspage.cpp
+    src/windowssockettable.h
     src/appruledialog.h
     src/appruledialog.cpp
     src/diagnostics.h

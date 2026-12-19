@@ -14,7 +14,7 @@ CONFIG += c++17 windows
 CONFIG -= console
 TEMPLATE = app
 TARGET = Flowbit
-VERSION = 1.0.4
+VERSION = 1.0.5
 
 # Per-configuration output dirs, mirroring the layout used by the scripts.
 CONFIG(debug, debug|release) {
@@ -77,6 +77,7 @@ SOURCES += \
     src/etwclass.cpp \
     src/applimitengine.cpp \
     src/applimiterpage.cpp \
+    src/connectionspage.cpp \
     src/appruledialog.cpp \
     src/diagnostics.cpp \
     src/diagnosticspanel.cpp \
@@ -110,6 +111,7 @@ HEADERS += \
     src/schedule.h \
     src/settingsstore.h \
     src/speedmonitor.h \
+    src/speedoverlay.h \
     src/units.h \
     src/usagetracker.h \
     src/theme.h \
@@ -135,6 +137,8 @@ HEADERS += \
     src/etwclass.h \
     src/applimitengine.h \
     src/applimiterpage.h \
+    src/connectionspage.h \
+    src/windowssockettable.h \
     src/appruledialog.h \
     src/diagnostics.h \
     src/diagnosticspanel.h \

@@ -117,6 +117,11 @@ AppLimitCard::AppLimitCard(const AppRule &rule, const AppLimitState &state,
 
     root->addLayout(limits);
 
+    m_priorityNote = new QLabel(this);
+    m_priorityNote->setObjectName(QStringLiteral("sub"));
+    m_priorityNote->setWordWrap(true);
+    root->addWidget(m_priorityNote);
+
     // ---- actions -----------------------------------------------------------
     auto *actions = new QHBoxLayout();
     actions->setSpacing(6);
@@ -135,6 +140,12 @@ AppLimitCard::AppLimitCard(const AppRule &rule, const AppLimitState &state,
     connect(schedule, &QPushButton::clicked, this,
             [this] { emit scheduleRequested(m_rule.id); });
     actions->addWidget(schedule);
+
+    auto *connections = new QPushButton(QStringLiteral("Connections"), this);
+    connections->setObjectName(QStringLiteral("ghost"));
+    connect(connections, &QPushButton::clicked, this,
+            [this] { emit connectionsRequested(m_rule.exe); });
+    actions->addWidget(connections);
 
     auto *del = new QPushButton(QStringLiteral("Delete"), this);
     del->setObjectName(QStringLiteral("ghost"));
@@ -223,6 +234,19 @@ void AppLimitCard::rebuild()
         : QStringLiteral("Configured schedule limits. The status above shows whether they are currently active.");
     m_downValue->setToolTip(source);
     m_upValue->setToolTip(source);
+
+    m_priorityNote->setVisible(m_rule.gamePriority);
+    if (m_rule.gamePriority) {
+        QString state = QStringLiteral("Game priority ready when focused");
+        if (!m_rule.enabled)
+            state = QStringLiteral("Game priority off");
+        else if (!m_engineRunning)
+            state = QStringLiteral("Game priority unavailable");
+        else if (m_state.priorityActive)
+            state = QStringLiteral("Game priority active");
+        m_priorityNote->setText(QStringLiteral("%1  ·  Background TCP ↓ %2  ↑ %3")
+            .arg(state, limitText(m_rule.backgroundDown), limitText(m_rule.backgroundUp)));
+    }
 
     if (m_status) {
         // The status distinguishes three genuinely different situations, so a user
@@ -344,6 +368,7 @@ void AppLimiterPage::rebuildCards()
         connect(card, &AppLimitCard::deleteRequested, this, &AppLimiterPage::deleteRequested);
         connect(card, &AppLimitCard::scheduleRequested, this,
                 &AppLimiterPage::scheduleRequested);
+        connect(card, &AppLimitCard::connectionsRequested, this, &AppLimiterPage::connectionsRequested);
         connect(card, &AppLimitCard::enabledChanged, this,
                 &AppLimiterPage::enabledChanged);
         // Inserted before the trailing stretch so cards stay pinned to the top.

@@ -76,6 +76,7 @@ struct AppLimitState {
     bool active = false;        // a rule is currently in force
     int matchedWindow = -1;     // index of the matching schedule window, -1 = always-on
     QString reason;             // "Outside schedule", "Disabled", ...
+    bool priorityActive = false;
 };
 
 // Per-application bandwidth limiter.
@@ -176,6 +177,9 @@ public:
     static FlowTuple normaliseV6Tuple(const quint32 saddr[4], quint16 sport,
                                       const quint32 daddr[4], quint16 dport,
                                       quint8 protocol, bool outbound);
+    static FlowTuple normaliseDriverFlow(const quint32 localHost[4], quint16 localPort,
+                                         const quint32 remoteHost[4], quint16 remotePort,
+                                         quint8 protocol);
 
     // Picks the rule that governs `path` (or `exe` when the path is unknown).
     // Returns the index into `rules`, or -1.
@@ -185,6 +189,9 @@ public:
     // "launcher.exe" are not conflated.
     static int matchRuleByPath(const QVector<AppRule> &rules, const QString &path,
                                const QString &exe);
+
+    // Priority needs a verified process path, including for name-only rules.
+    static int priorityRuleForPath(const QVector<AppRule> &rules, const QString &path);
 
     // Resolves which of a rule's schedule windows is open at `now`, or -1 when the
     // rule is always-on (no windows) or no window matches.

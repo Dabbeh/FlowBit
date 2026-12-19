@@ -130,6 +130,21 @@ int main(int argc, char *argv[])
         // Hash agreement is required for the QHash lookup to work at all.
         check(qHash(out) == qHash(in),
               "equal tuples hash equally, so the lookup can find them");
+
+        const quint32 localHost[4] = {0x0a000102, 0x0000ffff, 0, 0};
+        const quint32 remoteHost[4] = {0xcb00712a, 0x0000ffff, 0, 0};
+        const FlowTuple observed = AppLimitEngine::normaliseDriverFlow(localHost, 51000,
+            remoteHost, 27015, 17);
+        const FlowTuple inbound = AppLimitEngine::normaliseTuple(0x2a7100cb, 27015,
+            0x0201000a, 51000, 17, false);
+        check(observed == inbound, "a WinDivert UDP peer matches its actual IPv4 packets");
+        const quint32 localV6Host[4] = {1, 0, 0, 0x20010db8};
+        const quint32 remoteV6Host[4] = {2, 0, 0, 0x20010db8};
+        const auto ipv6Peer = AppLimitEngine::normaliseDriverFlow(localV6Host, 51000,
+            remoteV6Host, 27015, 17);
+        check(ipv6Peer.family == 23 && ipv6Peer.remote[0] == 0xb80d0120
+                  && ipv6Peer.remote[3] == 0x02000000 && ipv6Peer.remotePort == 27015,
+              "the UDP peer preserves the IPv6 address and port");
     }
 
     // =====================================================================
@@ -140,6 +155,18 @@ int main(int argc, char *argv[])
         QVector<AppRule> rules;
         rules.append(makeRule(1, QStringLiteral("steam.exe"), 200 * 1024, 0));
         rules.append(makeRule(2, QStringLiteral("chrome.exe"), 500 * 1024, 0));
+
+        check(AppLimitEngine::priorityRuleForPath(rules, rules[0].path) == -1,
+              "older app rules do not activate game priority by default");
+        rules[0].gamePriority = true;
+        check(AppLimitEngine::priorityRuleForPath(rules, QStringLiteral("C:/apps/Steam.exe")) == 0,
+              "the configured foreground executable activates priority");
+        check(AppLimitEngine::priorityRuleForPath(rules, QStringLiteral("C:/other/steam.exe")) == -1,
+              "an unrelated executable with the same name does not activate priority");
+        rules[0].enabled = false;
+        check(AppLimitEngine::priorityRuleForPath(rules, rules[0].path) == -1,
+              "a disabled rule does not activate priority");
+        rules[0].enabled = true;
 
         check(AppLimitEngine::matchRuleByPath(rules, QStringLiteral("C:/apps/steam.exe"),
                                               QStringLiteral("steam.exe"))
@@ -524,10 +551,14 @@ int main(int argc, char *argv[])
             Settings s;
             s.enabled = true;
             s.defaultDown = 1024 * 1024;
+            s.showSpeedOverlay = true;
 
             AppRule r = makeRule(0, QStringLiteral("steam.exe"), 200 * 1024, 50 * 1024);
             r.name = QStringLiteral("Steam");
             r.path = QStringLiteral("C:/Program Files (x86)/Steam/steam.exe");
+            r.gamePriority = true;
+            r.backgroundDown = 384 * 1024;
+            r.backgroundUp = 64 * 1024;
             Rule w;
             w.from = QStringLiteral("22:00");
             w.to = QStringLiteral("07:00");
@@ -567,6 +598,9 @@ int main(int argc, char *argv[])
                 check(a.down == 200 * 1024 && a.up == 50 * 1024,
                       "both independent limits are preserved");
                 check(a.enabled, "the enabled state is preserved");
+                check(a.gamePriority && a.backgroundDown == 384 * 1024
+                          && a.backgroundUp == 64 * 1024,
+                      "game priority preserves its independent background rates");
                 check(a.windows.size() == 1, "the schedule window is preserved");
                 if (!a.windows.isEmpty()) {
                     check(a.windows.at(0).from == QStringLiteral("22:00")
@@ -585,6 +619,7 @@ int main(int argc, char *argv[])
             // The system-wide settings must be untouched by any of this.
             check(loaded.enabled && loaded.defaultDown == 1024 * 1024,
                   "existing system-wide settings are unaffected by app rules");
+            check(loaded.showSpeedOverlay, "the speed overlay preference survives restart");
         }
 
         // ---- upgrade path -------------------------------------------------

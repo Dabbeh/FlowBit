@@ -1,6 +1,7 @@
 #include "appruledialog.h"
 
 #include "appnames.h"
+#include "rateeditor.h"
 #include "theme.h"
 #include "units.h"
 
@@ -17,6 +18,7 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QSet>
 #include <QVBoxLayout>
 
@@ -185,8 +187,17 @@ AppRuleDialog::AppRuleDialog(const AppRule &rule, bool isNew, QWidget *parent)
 
 void AppRuleDialog::buildUi()
 {
-    auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(16, 16, 16, 16);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(16, 16, 16, 16);
+    auto *scroll = new QScrollArea(this);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidgetResizable(true);
+    auto *body = new QWidget;
+    scroll->setWidget(body);
+    outer->addWidget(scroll, 1);
+    auto *root = new QVBoxLayout(body);
+    root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(12);
 
     // ---- chosen application ------------------------------------------------
@@ -292,6 +303,27 @@ void AppRuleDialog::buildUi()
 
     root->addWidget(limitsBox);
 
+    m_gamePriority = new QCheckBox(QStringLiteral("Game priority while this app has focus"), this);
+    m_gamePriority->setChecked(m_rule.gamePriority);
+    root->addWidget(m_gamePriority);
+
+    auto *background = new QGroupBox(QStringLiteral("Background TCP limits"), this);
+    auto *backgroundForm = new QFormLayout(background);
+    m_backgroundDown = new RateEditor(theme::kGraphDownload(), background);
+    m_backgroundUp = new RateEditor(theme::kGraphUpload(), background);
+    m_backgroundDown->setRate(m_rule.backgroundDown);
+    m_backgroundUp->setRate(m_rule.backgroundUp);
+    backgroundForm->addRow(QStringLiteral("Download"), m_backgroundDown);
+    backgroundForm->addRow(QStringLiteral("Upload"), m_backgroundUp);
+    auto *hint = new QLabel(QStringLiteral("For Steam games, choose the game's own executable. "
+        "While it has focus, Flowbit slows other apps' TCP traffic. Your own app and system limits still apply."), background);
+    hint->setObjectName(QStringLiteral("sub"));
+    hint->setWordWrap(true);
+    backgroundForm->addRow(hint);
+    background->setVisible(m_rule.gamePriority);
+    connect(m_gamePriority, &QCheckBox::toggled, background, &QWidget::setVisible);
+    root->addWidget(background);
+
     m_error = new QLabel(this);
     m_error->setObjectName(QStringLiteral("errorText"));
     m_error->setWordWrap(true);
@@ -313,7 +345,7 @@ void AppRuleDialog::buildUi()
     connect(m_ok, &QPushButton::clicked, this, &AppRuleDialog::applyAndAccept);
     buttons->addWidget(m_ok);
 
-    root->addLayout(buttons);
+    outer->addLayout(buttons);
 
     // Populate the picker and the existing limits.
     m_all = runningApplications();
@@ -463,7 +495,11 @@ QString AppRuleDialog::validationError() const
     if (badLimit(m_upValue))
         return QStringLiteral("The upload limit must be a number, or empty for unlimited.");
 
-    if (limitFrom(m_downUnit, m_downValue) == kUnlimited
+    if (m_gamePriority->isChecked()
+        && m_backgroundDown->rate() == kUnlimited && m_backgroundUp->rate() == kUnlimited)
+        return QStringLiteral("Set a background download or upload limit for game priority.");
+
+    if (!m_gamePriority->isChecked() && limitFrom(m_downUnit, m_downValue) == kUnlimited
         && limitFrom(m_upUnit, m_upValue) == kUnlimited) {
         return QStringLiteral(
             "Set at least one limit. With both directions unlimited this entry would "
@@ -481,6 +517,9 @@ void AppRuleDialog::applyAndAccept()
     m_rule.down = limitFrom(m_downUnit, m_downValue);
     m_rule.up = limitFrom(m_upUnit, m_upValue);
     m_rule.enabled = m_enabled->isChecked();
+    m_rule.gamePriority = m_gamePriority->isChecked();
+    m_rule.backgroundDown = m_backgroundDown->rate();
+    m_rule.backgroundUp = m_backgroundUp->rate();
 
     const QString error = validationError();
     if (!error.isEmpty()) {

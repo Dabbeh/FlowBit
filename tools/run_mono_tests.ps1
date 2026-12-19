@@ -50,6 +50,7 @@ $sources = @(
     "$root\src\diagnostics.cpp",
     "$root\src\appruledialog.cpp",
     "$root\src\applimiterpage.cpp",
+    "$root\src\connectionspage.cpp",
     "$root\src\applimitengine.cpp",
     "$root\src\scheduledialog.cpp",
     "$root\src\schedulecard.cpp",

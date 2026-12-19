@@ -78,6 +78,10 @@ struct AppRule {
     RateBps up = kUnlimited;
     bool enabled = true;
 
+    bool gamePriority = false;
+    RateBps backgroundDown = 1024 * 1024;
+    RateBps backgroundUp = 256 * 1024;
+
     // Per-application schedule. Empty means "always active while enabled".
     //
     // Stored as a list rather than a single window so an application can have
@@ -111,6 +115,7 @@ struct Settings {
 
     // Live throughput readout in the UI.
     bool showThroughput = true;
+    bool showSpeedOverlay = false;
 
     // Appearance. Stored as a small enum so the file stays readable:
     // "auto" follows the Windows apps-light/dark setting, "light"/"dark" force it.

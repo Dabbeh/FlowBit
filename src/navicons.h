@@ -26,6 +26,7 @@ enum class Kind {
     Limiter,      // slider track with a handle
     Scheduler,    // clock
     AppLimiter,   // window with a bar
+    Connections,  // connected endpoints
     Statistics,   // bar chart
     Settings,     // gear
 };

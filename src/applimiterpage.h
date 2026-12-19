@@ -39,6 +39,7 @@ signals:
     void deleteRequested(quint64 id);
     void enabledChanged(quint64 id, bool enabled);
     void scheduleRequested(quint64 id);
+    void connectionsRequested(const QString &executable);
 
 private:
     void rebuild();
@@ -55,6 +56,7 @@ private:
     QLabel *m_upArrow = nullptr;
     QLabel *m_upValue = nullptr;
     QLabel *m_scheduleSummary = nullptr;
+    QLabel *m_priorityNote = nullptr;
     QPushButton *m_enabled = nullptr;
 };
 
@@ -86,6 +88,7 @@ signals:
     void deleteRequested(quint64 id);
     void enabledChanged(quint64 id, bool enabled);
     void scheduleRequested(quint64 id);
+    void connectionsRequested(const QString &executable);
 
 private:
     void rebuildCards();

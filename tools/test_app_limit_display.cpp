@@ -1,9 +1,15 @@
 #include "applimiterpage.h"
 #include "applimitengine.h"
+#include "appruledialog.h"
+#include "rateeditor.h"
+#include "speedoverlay.h"
 #include "theme.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QDateTime>
 #include <QLabel>
+#include <QImage>
+#include <QPushButton>
 #include <cstdio>
 
 using namespace net;
@@ -113,6 +119,55 @@ int main(int argc, char **argv)
     card.setRule(rule, state, true);
     check(cardShows(256 * 1024) && hasText(QStringLiteral("Always on")),
           "with no schedule the screenshot case shows its original 256 KB/s limit");
+
+    AppRule game;
+    game.path = QCoreApplication::applicationFilePath();
+    game.exe = QStringLiteral("game.exe");
+    AppRuleDialog editor(game, false);
+    for (auto *checkbox : editor.findChildren<QCheckBox *>()) {
+        if (checkbox->text().startsWith(QStringLiteral("Game priority")))
+            checkbox->setChecked(true);
+    }
+    const auto background = editor.findChildren<RateEditor *>();
+    check(background.size() == 2, "the app editor exposes separate background limits");
+    if (background.size() == 2) {
+        background[0]->setRate(384 * 1024);
+        background[1]->setRate(64 * 1024);
+    }
+    for (auto *button : editor.findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("Save"))
+            button->click();
+    }
+    const auto priorityRule = editor.rule();
+    check(editor.result() == QDialog::Accepted && priorityRule.gamePriority
+              && priorityRule.down == kUnlimited && priorityRule.up == kUnlimited,
+          "a game can be prioritized without imposing a cap on the game itself");
+    check(priorityRule.backgroundDown == 384 * 1024 && priorityRule.backgroundUp == 64 * 1024,
+          "saving the game keeps the background rates separate from its own limits");
+
+    SpeedOverlay overlay;
+    overlay.setRates(QStringLiteral("1.00 MB/s"), QStringLiteral("64 KB/s"));
+    bool downShown = false, upShown = false;
+    for (auto *label : overlay.findChildren<QLabel *>()) {
+        downShown |= label->text() == QStringLiteral("1.00 MB/s");
+        upShown |= label->text() == QStringLiteral("64 KB/s");
+    }
+    check(downShown && upShown, "the overlay shows both live directions");
+    check(overlay.windowFlags().testFlag(Qt::WindowStaysOnTopHint)
+              && overlay.windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus)
+              && overlay.testAttribute(Qt::WA_ShowWithoutActivating),
+          "the overlay stays on top without taking focus from the game");
+    overlay.show();
+    app.processEvents();
+    const QImage overlayImage = overlay.grab().toImage();
+    const int right = overlayImage.width() - 1;
+    const int bottom = overlayImage.height() - 1;
+    check(!overlayImage.isNull() && overlayImage.pixelColor(0, 0).alpha() == 0
+              && overlayImage.pixelColor(right, 0).alpha() == 0
+              && overlayImage.pixelColor(0, bottom).alpha() == 0
+              && overlayImage.pixelColor(right, bottom).alpha() == 0
+              && overlayImage.pixelColor(overlayImage.width() / 2, bottom / 2).alpha() == 255,
+          "the floating overlay has transparent corners and an opaque interior");
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }

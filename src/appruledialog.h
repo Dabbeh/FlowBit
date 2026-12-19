@@ -14,6 +14,8 @@ class QTableWidget;
 
 namespace net {
 
+class RateEditor;
+
 // A snapshot of one installed or running application, used by the picker.
 struct AppCandidate {
     QString name;        // friendly name
@@ -78,6 +80,9 @@ private:
     QComboBox *m_upUnit = nullptr;
 
     QCheckBox *m_enabled = nullptr;
+    QCheckBox *m_gamePriority = nullptr;
+    RateEditor *m_backgroundDown = nullptr;
+    RateEditor *m_backgroundUp = nullptr;
     QLabel *m_error = nullptr;
     QPushButton *m_ok = nullptr;
 

@@ -6,6 +6,7 @@
 #include "diagnosticspanel.h"
 #include "applimitengine.h"
 #include "applimiterpage.h"
+#include "connectionspage.h"
 #include "updater.h"
 #include "autostart.h"
 #include <QCheckBox>
@@ -30,6 +31,7 @@
 #include "sidebar.h"
 #include "speedgraph.h"
 #include "speedmonitor.h"
+#include "speedoverlay.h"
 #include "theme.h"
 #include "throttleengine.h"
 #include "toggleswitch.h"
@@ -56,6 +58,7 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <QPainter>
+#include <QPixmap>
 #include <QPolygonF>
 #include <QProcess>
 #include <QPushButton>
@@ -67,7 +70,6 @@
 #include <QEasingCurve>
 #include <QGraphicsOpacityEffect>
 #include <QGridLayout>
-#include <QPropertyAnimation>
 #include <QSignalBlocker>
 #include <QStatusBar>
 #include <QSystemTrayIcon>
@@ -75,6 +77,7 @@
 #include <QTimer>
 #include <QLayout>
 #include <QVBoxLayout>
+#include <QVariantAnimation>
 
 #include <algorithm>
 #include <memory>
@@ -108,6 +111,73 @@ const Preset kPresets[] = {
 };
 
 } // namespace
+
+class MainWindow::PageTransition final : public QWidget
+{
+public:
+    explicit PageTransition(QStackedWidget *stack) : QWidget(stack)
+    {
+        setObjectName(QStringLiteral("pageTransition"));
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_OpaquePaintEvent);
+        hide();
+        stack->installEventFilter(this);
+
+        m_blend.setDuration(160);
+        m_blend.setStartValue(1.0);
+        m_blend.setEndValue(0.0);
+        m_blend.setEasingCurve(QEasingCurve::InOutSine);
+        connect(&m_blend, &QVariantAnimation::valueChanged, this, [this] { update(); });
+        connect(&m_blend, &QVariantAnimation::finished, this, &PageTransition::clear);
+    }
+
+    void play(QPixmap previous)
+    {
+        if (previous.isNull() || !parentWidget()->isVisible())
+            return;
+        QPixmap current = parentWidget()->grab();
+        if (current.size() != previous.size() || current.devicePixelRatio() != previous.devicePixelRatio())
+            return;
+
+        m_previous = std::move(previous);
+        m_current = std::move(current);
+        setGeometry(parentWidget()->rect());
+        m_blend.start();
+        show();
+        raise();
+    }
+
+    void clear()
+    {
+        m_blend.stop();
+        hide();
+        m_previous = {};
+        m_current = {};
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        // Blend two opaque frames so the live table never fades through the
+        // window background or has to repaint for every animation step.
+        QPainter painter(this);
+        painter.drawPixmap(0, 0, m_current);
+        painter.setOpacity(m_blend.currentValue().toReal());
+        painter.drawPixmap(0, 0, m_previous);
+    }
+
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (object == parentWidget() && (event->type() == QEvent::Resize || event->type() == QEvent::Hide))
+            clear();
+        return QWidget::eventFilter(object, event);
+    }
+
+private:
+    QVariantAnimation m_blend;
+    QPixmap m_previous;
+    QPixmap m_current;
+};
 
 MainWindow::MainWindow(SettingsStore *store, ThrottleEngine *engine, SpeedMonitor *monitor,
                        UsageTracker *usage, QWidget *parent)
@@ -534,6 +604,7 @@ void MainWindow::buildUi()
     contentLayout->setSpacing(0);
 
     m_pages = new QStackedWidget(content);
+    m_pageTransition = new PageTransition(m_pages);
     m_dashboardPage = buildDashboardPage();
     m_schedulerPage = buildSchedulerPage();
     m_appLimiterPage = buildAppLimiterPage();
@@ -544,6 +615,7 @@ void MainWindow::buildUi()
     m_pages->addWidget(m_dashboardPage);
     m_pages->addWidget(m_schedulerPage);
     m_pages->addWidget(m_appLimiterPage);
+    m_pages->addWidget(buildConnectionsPage());
     m_pages->addWidget(m_statisticsPage);
     m_pages->addWidget(m_settingsPage);
     contentLayout->addWidget(m_pages, 1);
@@ -685,42 +757,13 @@ void MainWindow::onPageSelected(int page)
     if (page < 0 || page >= m_pages->count())
         return;
 
-    m_pages->setCurrentIndex(page);
-
-    // A short cross-fade on the incoming page: enough to make the sidebar feel
-    // alive without competing with the live graph (which keeps animating at full
-    // rate - the tween is on page opacity only, nothing is repainted differently).
-    if (QWidget *incoming = m_pages->currentWidget()) {
-        auto *fx = new QGraphicsOpacityEffect(incoming);
-        fx->setOpacity(0.0);
-        // Keep the previous effect from stacking: one effect per page.
-        incoming->setGraphicsEffect(fx);
-
-        auto *anim = new QPropertyAnimation(fx, "opacity", incoming);
-        anim->setDuration(150);
-        anim->setStartValue(0.0);
-        anim->setEndValue(1.0);
-        anim->setEasingCurve(QEasingCurve::OutCubic);
-
-        // Clean up in a safe order, and only once each.
-        //
-        // This previously called incoming->setGraphicsEffect(nullptr) from the
-        // animation's own finished handler while the animation was ALSO marked
-        // DeleteWhenStopped. setGraphicsEffect(nullptr) destroys the effect - the
-        // animation's target - and the animation object is then destroyed too, so
-        // a page switch could touch freed memory. That is the same class of fault
-        // as the Show Less crash (0xc0000005 inside Qt6Core.dll).
-        //
-        // Now: detach the effect first, then delete the animation, once, from a
-        // single place, and clear the effect pointer the page would otherwise keep
-        // holding. Detaching is done via deleteLater so any pending repaint that
-        // still references the effect has run first.
-        connect(anim, &QPropertyAnimation::finished, incoming, [incoming, fx, anim] {
-            Q_UNUSED(fx)
-            incoming->setGraphicsEffect(nullptr);   // deletes fx, the old target
-            anim->deleteLater();                    // now safe: no target in use
-        });
-        anim->start();
+    QPixmap previous;
+    if (m_pages->currentIndex() != page) {
+        // If a switch interrupts a fade, start from the blend already on screen.
+        if (m_pages->isVisible())
+            previous = m_pages->grab();
+        m_pageTransition->clear();
+        m_pages->setCurrentIndex(page);
     }
 
     // Pages read shared state, so refresh the ones whose figures are derived
@@ -748,6 +791,7 @@ void MainWindow::onPageSelected(int page)
     default:
         break;
     }
+    m_pageTransition->play(std::move(previous));
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,8 +1068,23 @@ QWidget *MainWindow::buildAppLimiterPage()
             &MainWindow::onAppRuleEnabledChanged);
     connect(m_appLimiterPageWidget, &AppLimiterPage::scheduleRequested, this,
             &MainWindow::onAppRuleSchedule);
+    connect(m_appLimiterPageWidget, &AppLimiterPage::connectionsRequested, this,
+            [this](const QString &executable) {
+                m_connectionsView->setAppFilter(executable);
+                m_sidebar->setCurrentPage(Sidebar::Connections);
+            });
 
     layout->addWidget(m_appLimiterPageWidget, 1);
+    return page;
+}
+
+QWidget *MainWindow::buildConnectionsPage()
+{
+    QWidget *body = nullptr;
+    QWidget *page = makePage(QStringLiteral("Connections"),
+        QStringLiteral("See which remote IPs your apps send data to and receive data from."), &body);
+    m_connectionsView = new ConnectionsPage(body);
+    body->layout()->addWidget(m_connectionsView);
     return page;
 }
 
@@ -1328,6 +1387,10 @@ QWidget *MainWindow::buildSettingsPage()
         note->setObjectName(QStringLiteral("sub"));
         note->setWordWrap(true);
         cl->addWidget(note);
+
+        m_speedOverlayCheck = new QCheckBox(QStringLiteral("Show live speed overlay"), card);
+        connect(m_speedOverlayCheck, &QCheckBox::toggled, this, &MainWindow::setSpeedOverlayEnabled);
+        cl->addWidget(m_speedOverlayCheck);
 
         layout->addWidget(card);
     }
@@ -2153,6 +2216,10 @@ void MainWindow::buildTray()
     connect(m_trayEnabledAction, &QAction::toggled, this, &MainWindow::toggleFromTray);
     menu->addAction(m_trayEnabledAction);
 
+    m_trayOverlayAction = menu->addAction(QStringLiteral("Speed overlay"));
+    m_trayOverlayAction->setCheckable(true);
+    connect(m_trayOverlayAction, &QAction::toggled, this, &MainWindow::setSpeedOverlayEnabled);
+
     menu->addSeparator();
 
     auto *showAction = new QAction(QStringLiteral("Show Flowbit"), this);
@@ -2306,6 +2373,7 @@ void MainWindow::loadFromStore()
     m_loading = false;
 
     m_usage->load(settings.usage);
+    applySpeedOverlay(settings.showSpeedOverlay);
 
     // The automatic check, offered once at launch.
     //
@@ -3364,12 +3432,41 @@ void MainWindow::onThroughput(double downBps, double upBps)
 {
     m_downCounter->setText(theme::formatBytesPerSec(downBps));
     m_upCounter->setText(theme::formatBytesPerSec(upBps));
+    if (m_speedOverlay && m_speedOverlay->isVisible())
+        m_speedOverlay->setRates(m_downCounter->text(), m_upCounter->text());
 
     m_graph->addSample(downBps, upBps);
 
     // The sampling interval can drift; the adapter's exact byte deltas remain
     // authoritative for quota totals regardless of how long the tick took.
     m_usage->addSample(m_monitor->lastDownBytes(), m_monitor->lastUpBytes());
+}
+
+void MainWindow::setSpeedOverlayEnabled(bool enabled)
+{
+    Settings settings = m_store->load();
+    const bool previous = settings.showSpeedOverlay;
+    settings.showSpeedOverlay = enabled;
+    applySpeedOverlay(persistSettings(settings, QStringLiteral("the speed overlay")) ? enabled : previous);
+}
+
+void MainWindow::applySpeedOverlay(bool visible)
+{
+    if (m_speedOverlayCheck) {
+        const QSignalBlocker block(m_speedOverlayCheck);
+        m_speedOverlayCheck->setChecked(visible);
+    }
+    if (m_trayOverlayAction) {
+        const QSignalBlocker block(m_trayOverlayAction);
+        m_trayOverlayAction->setChecked(visible);
+    }
+    if (visible) {
+        if (!m_speedOverlay)
+            m_speedOverlay = std::make_unique<SpeedOverlay>();
+        m_speedOverlay->setRates(m_downCounter->text(), m_upCounter->text());
+    }
+    if (m_speedOverlay)
+        m_speedOverlay->setVisible(visible);
 }
 
 void MainWindow::onUsageChanged()
@@ -3433,6 +3530,8 @@ void MainWindow::onEngineStateChanged(bool throttling)
 
 void MainWindow::reapplyWidgetStyles()
 {
+    if (m_speedOverlay)
+        m_speedOverlay->update();
     // Widgets given their OWN setStyleSheet() override the application sheet, and
     // the colour was baked into the string when they were built. Reinstalling the
     // global sheet does not touch them, so switching dark -> light used to leave

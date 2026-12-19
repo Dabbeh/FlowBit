@@ -116,6 +116,9 @@ QJsonObject appRuleToJson(const AppRule &rule)
     o.insert(QStringLiteral("downBps"), double(rule.down));
     o.insert(QStringLiteral("upBps"), double(rule.up));
     o.insert(QStringLiteral("enabled"), rule.enabled);
+    o.insert(QStringLiteral("gamePriority"), rule.gamePriority);
+    o.insert(QStringLiteral("backgroundDownBps"), double(rule.backgroundDown));
+    o.insert(QStringLiteral("backgroundUpBps"), double(rule.backgroundUp));
 
     // Per-application schedule windows reuse the global Rule shape, so they
     // serialise through the same helper and inherit overnight handling and day
@@ -138,6 +141,9 @@ AppRule appRuleFromJson(const QJsonObject &o)
     rule.down = clampRate(o.value(QStringLiteral("downBps")).toDouble(0));
     rule.up = clampRate(o.value(QStringLiteral("upBps")).toDouble(0));
     rule.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+    rule.gamePriority = o.value(QStringLiteral("gamePriority")).toBool();
+    rule.backgroundDown = clampRate(o.value(QStringLiteral("backgroundDownBps")).toDouble(rule.backgroundDown));
+    rule.backgroundUp = clampRate(o.value(QStringLiteral("backgroundUpBps")).toDouble(rule.backgroundUp));
 
     const QJsonArray windows = o.value(QStringLiteral("windows")).toArray();
     for (const QJsonValue &v : windows) {
@@ -329,6 +335,7 @@ Settings SettingsStore::load() const
     settings.defaultDown = clampRate(root.value(QStringLiteral("defaultDownBps")).toDouble(0));
     settings.defaultUp = clampRate(root.value(QStringLiteral("defaultUpBps")).toDouble(0));
     settings.showThroughput = root.value(QStringLiteral("showThroughput")).toBool(true);
+    settings.showSpeedOverlay = root.value(QStringLiteral("showSpeedOverlay")).toBool(false);
 
     // Startup and closing. The defaults match the struct, so a file written before these
     // existed behaves exactly as it did: nothing added to startup, X hides to the tray, and
@@ -421,6 +428,7 @@ bool SettingsStore::save(const Settings &settings, QString *error) const
     root.insert(QStringLiteral("defaultDownBps"), double(settings.defaultDown));
     root.insert(QStringLiteral("defaultUpBps"), double(settings.defaultUp));
     root.insert(QStringLiteral("showThroughput"), settings.showThroughput);
+    root.insert(QStringLiteral("showSpeedOverlay"), settings.showSpeedOverlay);
 
     // Startup and closing. Written unconditionally rather than only when set, so the file
     // always states the behaviour plainly and a reader does not have to know the defaults.

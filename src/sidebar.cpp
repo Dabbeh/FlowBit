@@ -35,6 +35,7 @@ const Item kItems[] = {
     {Sidebar::Dashboard, icons::Kind::Dashboard, "Dashboard", "Live speed, usage and a summary of the active limits"},
     {Sidebar::Scheduler, icons::Kind::Scheduler, "Scheduler", "Automatic bandwidth limits by time and day"},
     {Sidebar::AppLimiter, icons::Kind::AppLimiter, "App Limiter", "Bandwidth limits for individual applications"},
+    {Sidebar::Connections, icons::Kind::Connections, "Connections", "Live uploads and downloads by remote IP"},
     {Sidebar::Statistics, icons::Kind::Statistics, "Statistics", "Data usage history and quota"},
     {Sidebar::Settings, icons::Kind::Settings, "Settings", "Appearance, diagnostics and application options"},
 };

@@ -27,6 +27,7 @@ public:
         Dashboard = 0,
         Scheduler,
         AppLimiter,
+        Connections,
         Statistics,
         Settings,
         PageCount,
