@@ -1,6 +1,6 @@
 {
-  "version": "1.0.4",
-  "notes": "App Limiter cards now show saved schedule limits even outside their hours, matching the Schedule dialog. Applications without schedules show their original limits.",
-  "url": "https://github.com/Dabbeh/FlowBit/releases/download/v1.0.4/Flowbit.exe",
-  "sha256": "fb8b822c98cbb7de6518035c5d7d4f8b4d3ccb89cdc9f4f6acdd28b23911f9ad"
+  "version": "1.0.6",
+  "notes": "Choose a month in Statistics to see your totals and top apps. Explore live connections, process controls, the speed overlay and game priority. Includes fixes for App Limiter and Show More.",
+  "url": "https://github.com/Dabbeh/FlowBit/releases/download/v1.0.6/Flowbit.exe",
+  "sha256": "47ea55a1cf422d5e37e6ae358eda60c40802b83fd703fc5b447cb3595828e25b"
 }
