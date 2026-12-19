@@ -21,6 +21,7 @@ protected:
 
 private:
     void renderRows();
+    void showProcessMenu(int row);
     class Capture;
     std::unique_ptr<Capture> m_capture;
     QLineEdit *m_filter;

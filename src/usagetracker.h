@@ -95,6 +95,17 @@ public:
     // Applications seen in the last `days` days (default: the whole cycle), summed
     // and sorted busiest-first. `days` of 1 means today.
     QVector<AppUsage> appUsageOverDays(int days) const;
+    QVector<AppUsage> appUsageBetween(const QDate &first, const QDate &last) const;
+
+    struct Totals {
+        quint64 down = 0;
+        quint64 up = 0;
+        int recordedDays = 0;
+        quint64 peakBytes = 0;
+        QDate peakDate;
+    };
+    Totals totalsBetween(const QDate &first, const QDate &last) const;
+    QVector<QDate> recordedMonths() const;
 
     // Everything seen on one specific date.
     QVector<AppUsage> appUsageOn(const QDate &date) const;

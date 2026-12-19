@@ -413,6 +413,14 @@ private:
     QLabel *m_statCycle = nullptr;
     QLabel *m_statQuota = nullptr;
     QLabel *m_statRemaining = nullptr;
+    QComboBox *m_statPeriod = nullptr;
+    QWidget *m_cycleControls = nullptr;
+    QLabel *m_monthTotal = nullptr;
+    QLabel *m_monthDown = nullptr;
+    QLabel *m_monthUp = nullptr;
+    QLabel *m_monthAverage = nullptr;
+    QLabel *m_monthPeak = nullptr;
+    QLabel *m_monthTop = nullptr;
     QLabel *m_statDownUp = nullptr;
     QLabel *m_settingsAdapter = nullptr;
     QLabel *m_settingsDataDir = nullptr;

@@ -7,9 +7,14 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QDateTime>
+#include <QFileInfo>
 #include <QLabel>
 #include <QImage>
+#include <QLineEdit>
 #include <QPushButton>
+#include <QSignalSpy>
+#include <QTimer>
+#include <QTest>
 #include <cstdio>
 
 using namespace net;
@@ -144,6 +149,49 @@ int main(int argc, char **argv)
           "a game can be prioritized without imposing a cap on the game itself");
     check(priorityRule.backgroundDown == 384 * 1024 && priorityRule.backgroundUp == 64 * 1024,
           "saving the game keeps the background rates separate from its own limits");
+
+    for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        AppRule original;
+        original.id = 71;
+        original.path = QCoreApplication::applicationFilePath();
+        original.exe = QFileInfo(original.path).fileName();
+        original.down = mb;
+        AppRuleDialog dialog(original, false);
+        QLineEdit *download = nullptr;
+        for (auto *field : dialog.findChildren<QLineEdit *>()) {
+            if (field->placeholderText() == QStringLiteral("Unlimited")) {
+                download = field;
+                break;
+            }
+        }
+        QPushButton *browse = nullptr;
+        for (auto *button : dialog.findChildren<QPushButton *>()) {
+            if (button->text() == QStringLiteral("Browse..."))
+                browse = button;
+        }
+        check(download && browse, "the edit dialog exposes download and browse controls");
+        if (!download || !browse)
+            continue;
+        QSignalSpy browseClicks(browse, &QPushButton::clicked);
+        // A misplaced default button would open a native file picker. Close it
+        // on the next event so the regression reports failure instead of hanging.
+        QObject::connect(browse, &QPushButton::clicked, &dialog, [&dialog] {
+            QTimer::singleShot(0, &dialog, [] {
+                if (auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+                    modal->reject();
+            });
+        });
+        dialog.show();
+        download->setFocus();
+        app.processEvents();
+        download->selectAll();
+        QTest::keyClicks(download, "2");
+        QTest::keyClick(download, key);
+        check(dialog.result() == QDialog::Accepted && browseClicks.isEmpty()
+                  && dialog.rule().id == original.id && dialog.rule().exe == original.exe
+                  && dialog.rule().down == 2 * mb,
+              "Enter saves the edited speed for the same app without opening Browse");
+    }
 
     SpeedOverlay overlay;
     overlay.setRates(QStringLiteral("1.00 MB/s"), QStringLiteral("64 KB/s"));

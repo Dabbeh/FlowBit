@@ -252,6 +252,17 @@ int main(int argc, char **argv)
                 quotaFits &= button->isVisible() && card->rect().contains(button->geometry());
         }
         check(quotaFits, "quota readings, projection and reset controls fit inside their card");
+        if (quotaFits) {
+            QWidget *card = projection->parentWidget();
+            auto *pair = qobject_cast<ResponsivePair *>(card->parentWidget());
+            if (pair && pair->isStacked()) {
+                int resetTop = card->height();
+                for (auto *button : card->findChildren<QPushButton *>())
+                    resetTop = std::min(resetTop, button->y());
+                check(resetTop - projection->geometry().bottom() <= 24,
+                      "the stacked usage card keeps reset buttons close to the projection");
+            }
+        }
         scroll->verticalScrollBar()->setValue(0);
         const Frame before = sample();
         clickToggle();

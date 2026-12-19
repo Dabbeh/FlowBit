@@ -60,8 +60,10 @@ private:
     int m_firstStretch = 1;
     int m_secondStretch = 1;
     int m_threshold = 900;
-    // Shared card height, measured after polishing and held during middle-panel
-    // transitions so the layout cannot resize the graph to redistribute space.
+    // Hold measured heights during middle-panel transitions. Stacked cards
+    // use their own height; side-by-side cards share the taller height.
+    int m_firstHeight = 0;
+    int m_secondHeight = 0;
     int m_childHeight = 0;
 
     bool m_stacked = false;

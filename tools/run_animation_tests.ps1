@@ -35,6 +35,8 @@ foreach ($h in @('appactivitypanel.h', 'appmonitor.h', 'busydots.h')) {
 $sources = @(
     "$srcRoot\tools\test_animation_curve.cpp",
     "$srcRoot\src\appactivitypanel.cpp",
+    "$srcRoot\src\processactions.cpp",
+    "$srcRoot\src\processmenu.cpp",
     "$srcRoot\src\appmonitor.cpp",
     "$srcRoot\src\etwclass.cpp",
     "$srcRoot\src\appnames.cpp",

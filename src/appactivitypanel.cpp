@@ -2,9 +2,13 @@
 
 #include "appnames.h"
 #include "busydots.h"
+#include "processactions.h"
+#include "processmenu.h"
 #include "theme.h"
 
 #include <QFrame>
+#include <QDir>
+#include <QFileInfo>
 #include <QEasingCurve>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -32,6 +36,28 @@ namespace {
 // so it is a floor for legibility rather than for the arithmetic.
 constexpr int kMinColumnWidth = 56;
 constexpr int kRevealDurationMs = 360;
+
+QString rowKey(const AppTraffic &a)
+{
+    return a.executablePath.isEmpty() ? a.displayName : a.executablePath;
+}
+
+QVector<ProcessIdentity> resolveProcesses(const AppTraffic &a)
+{
+    QVector<ProcessIdentity> result;
+    const QString expectedPath = QDir::fromNativeSeparators(a.executablePath);
+    for (quint32 pid : a.pids) {
+        const auto process = ProcessActions::identify(pid);
+        if (!process.valid()
+            || (!expectedPath.isEmpty()
+                && expectedPath.compare(QDir::fromNativeSeparators(process.path), Qt::CaseInsensitive) != 0)
+            || (expectedPath.isEmpty() && !a.executableName.isEmpty()
+                && QFileInfo(process.path).fileName().compare(a.executableName, Qt::CaseInsensitive) != 0))
+            continue;
+        result.append(process);
+    }
+    return result;
+}
 
 // Rates are rendered with the app's existing formatting rules, so the units here
 // match the Live Speed readout exactly. Bytes, not bits - 1 MB/s is 8 Mbps, but
@@ -66,6 +92,7 @@ constexpr int kSettleMs = 140;
 AppActivityPanel::AppActivityPanel(AppMonitor *monitor, QWidget *parent)
     : QFrame(parent), m_monitor(monitor)
 {
+    ProcessActions::shared();
     setObjectName(QStringLiteral("card"));
     setStyleSheet(theme::cardStyleSheet(QStringLiteral("card")));
     QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Fixed);
@@ -158,6 +185,15 @@ AppActivityPanel::AppActivityPanel(AppMonitor *monitor, QWidget *parent)
 
     connect(m_table->horizontalHeader(), &QHeaderView::sectionClicked, this,
             &AppActivityPanel::sortByColumn);
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_table->setToolTip(QStringLiteral("Right-click an application for process actions."));
+    connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+        const auto *item = m_table->item(m_table->rowAt(point.y()), 0);
+        if (!item)
+            return;
+        const auto processes = item->data(Qt::UserRole).value<QVector<ProcessIdentity>>();
+        net::showProcessMenu(this, processes, item->text(), {}, item->data(Qt::UserRole + 1).toString());
+    });
 
     m_states->addWidget(m_table);
 
@@ -510,36 +546,50 @@ void AppActivityPanel::refresh()
     // Anti-flicker persistence: keep recently active applications visible for a
     // few idle refreshes before dropping them (bursty traffic stops rows from
     // blinking in and out every second).
-    auto keyOf = [](const AppTraffic &a) {
-        return a.executablePath.isEmpty() ? a.displayName : a.executablePath;
-    };
     QSet<QString> busy;
-    for (const AppTraffic &a : visible)
-        busy.insert(keyOf(a));
+    for (AppTraffic &a : visible) {
+        const auto k = rowKey(a);
+        busy.insert(k);
+        auto processes = resolveProcesses(a);
+        // A suspended sibling won't generate new traffic, but must remain resumable.
+        for (const auto &old : m_rowProcesses.value(k)) {
+            if (!a.pids.contains(old.pid) && ProcessActions::shared().isSuspended(old)) {
+                processes.append(old);
+                a.pids.append(old.pid);
+            }
+        }
+        m_rowProcesses.insert(k, processes);
+        m_persist.insert(k, {0, a});
+    }
 
     QMutableHashIterator<QString, QPair<int, AppTraffic>> pit(m_persist);
     while (pit.hasNext()) {
         pit.next();
         const QString k = pit.key();
-        if (busy.contains(k)) {
-            m_persist[k].first = 0;
+        if (busy.contains(k))
             continue;
-        }
-        if (++m_persist[k].first > 4) {
+        // Never resolve an idle PID as a new process, even if the executable matches.
+        auto &processes = m_rowProcesses[k];
+        processes.removeIf([](const ProcessIdentity &p) {
+            return ProcessActions::identify(p.pid).created != p.created;
+        });
+        const bool expired = ++pit.value().first > 4;
+        if (expired)
+            processes.removeIf([](const ProcessIdentity &p) {
+                return !ProcessActions::shared().isSuspended(p);
+            });
+        if (expired && processes.isEmpty()) {
+            m_rowProcesses.remove(k);
             pit.remove();
-        } else if (m_persist[k].second.totalBytesPerSec() > 0
-                   || m_persist[k].second.bytesIn > 0) {
-            AppTraffic idle = m_persist[k].second;
+        } else {
+            AppTraffic idle = pit.value().second;
             idle.downBytesPerSec = 0.0;
             idle.upBytesPerSec = 0.0;
             idle.pids.clear();
+            for (const auto &process : processes)
+                idle.pids.append(process.pid);
             visible.append(idle);
         }
-    }
-    for (const AppTraffic &a : visible) {
-        QPair<int, AppTraffic> &entry = m_persist[keyOf(a)];
-        entry.first = 0;
-        entry.second = a;
     }
 
     // Ranking order is taken from the freshly sorted list; row VALUES are updated
@@ -755,6 +805,9 @@ void AppActivityPanel::rebuildTable()
         // Name cell carries the icon. Icons are cached by appnames::appIcon, so
         // this does not re-extract per refresh.
         auto *nameItem = makeItem(a.displayName, Qt::AlignLeft);
+        const auto processes = m_rowProcesses.value(rowKey(a));
+        nameItem->setData(Qt::UserRole + 1, a.executableName);
+        nameItem->setData(Qt::UserRole, QVariant::fromValue(processes));
         nameItem->setIcon(appIcon(a.executablePath, a.executableName));
         nameItem->setToolTip(a.pids.isEmpty()
                                  ? a.displayName

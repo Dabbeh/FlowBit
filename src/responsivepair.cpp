@@ -30,15 +30,13 @@ void ResponsivePair::setPair(QWidget *first, QWidget *second, int firstStretch,
     m_layout->addWidget(m_first);
     m_layout->addWidget(m_second);
 
-    // Measure after stylesheet polishing and give both cards the same height.
-    // An embedded reveal can then grow without redistributing space between
-    // the Live Speed and Usage cards on every animation frame.
+    // Measure after polishing so stacked cards can fit their own content.
+    // These heights stay fixed while the embedded activity panel animates.
     m_first->ensurePolished();
     m_second->ensurePolished();
-    m_childHeight = qMax(qMax(m_first->sizeHint().height(), m_second->sizeHint().height()),
-                         qMax(m_first->minimumHeight(), m_second->minimumHeight()));
-    m_first->setFixedHeight(m_childHeight);
-    m_second->setFixedHeight(m_childHeight);
+    m_firstHeight = qMax(m_first->sizeHint().height(), m_first->minimumHeight());
+    m_secondHeight = qMax(m_second->sizeHint().height(), m_second->minimumHeight());
+    m_childHeight = qMax(m_firstHeight, m_secondHeight);
     applyLayout();
 }
 
@@ -85,6 +83,8 @@ void ResponsivePair::applyLayout()
     m_stacked = wantStacked;
     m_arranged = true;
 
+    m_first->setFixedHeight(wantStacked ? m_firstHeight : m_childHeight);
+    m_second->setFixedHeight(wantStacked ? m_secondHeight : m_childHeight);
     m_layout->setDirection(wantStacked ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     for (int i = 0; i < m_layout->count(); ++i) {
         QLayoutItem *item = m_layout->itemAt(i);
@@ -94,10 +94,10 @@ void ResponsivePair::applyLayout()
         m_layout->setStretch(i, wantStacked ? 0 : (isFirst ? m_firstStretch : m_secondStretch));
     }
 
-    // The pair can grow to include an animated middle panel. Its two cards
-    // retain their shared height in both orientations.
+    // The pair can grow to include an animated middle panel without resizing
+    // either of its cards during the reveal.
     setMaximumHeight(QWIDGETSIZE_MAX);
-    setMinimumHeight(wantStacked ? 2 * m_childHeight + 12 : m_childHeight);
+    setMinimumHeight(wantStacked ? m_firstHeight + m_secondHeight + 12 : m_childHeight);
     m_layout->activate();
     updateGeometry();
 

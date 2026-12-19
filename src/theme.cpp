@@ -634,7 +634,8 @@ QMenu {
     padding: 4px;
 }
 QMenu::item { padding: 5px 22px 5px 10px; border-radius: 5px; }
-QMenu::item:selected { background-color: %(navActive)s; color: %(text)s; }
+QMenu::item:selected:enabled { background-color: %(navActive)s; color: %(text)s; }
+QMenu::item:disabled { color: %(muted)s; }
 QMenu::separator { height: 1px; background: %(border)s; margin: 4px 6px; }
 QSlider::groove:horizontal {
     height: 4px; border-radius: 2px; background: %(strong)s;

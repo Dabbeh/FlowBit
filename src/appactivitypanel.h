@@ -1,6 +1,7 @@
 #pragma once
 
 #include "appmonitor.h"
+#include "processactions.h"
 
 #include <QFrame>
 #include <QElapsedTimer>
@@ -136,6 +137,7 @@ private:
     // for a few refreshes (shown at 0 B/s) before it is removed, so bursty
     // traffic does not make rows blink in and out every second.
     QHash<QString, QPair<int, AppTraffic>> m_persist;
+    QHash<QString, QVector<ProcessIdentity>> m_rowProcesses;
 
     QTableWidget *m_table = nullptr;
     QWidget *m_emptyState = nullptr;

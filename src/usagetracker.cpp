@@ -13,6 +13,14 @@ namespace net {
 
 namespace {
 
+// Retain two complete calendar years of history plus the current month.
+constexpr int kPreviousMonths = 24;
+
+QDate monthStart(const QDate &d)
+{
+    return QDate(d.year(), d.month(), 1);
+}
+
 QString keyFor(const QDate &d)
 {
     return d.toString(QStringLiteral("yyyy-MM-dd"));
@@ -60,19 +68,12 @@ QString UsageTracker::fileForApps(const QDate &month) const
 
 void UsageTracker::pruneOldMonths()
 {
-    // One file per month, written forever and never removed: the directory grew without limit for
-    // the life of the installation, holding per-application histories nobody can reach from the UI
-    // (the pages read the current cycle and the last 30 days).
-    //
-    // Twelve months is kept because that is the widest window any view can ask for, and a year is
-    // the obvious boundary for "how much did I use" questions. The current month is always kept.
-    constexpr int kKeepMonths = 13;
 
     QDir dir(m_dir);
     if (!dir.exists())
         return;
 
-    const QDate oldest = QDate::currentDate().addMonths(-(kKeepMonths - 1));
+    const QDate oldest = monthStart(QDate::currentDate()).addMonths(-kPreviousMonths);
     const QStringList files = dir.entryList({QStringLiteral("apps-*.json"),
                                              QStringLiteral("usage-*.json")},
                                             QDir::Files);
@@ -82,7 +83,7 @@ void UsageTracker::pruneOldMonths()
         // retention never actually deleted anything. Take the seven characters after the first
         // dash instead.
         const int dash = name.indexOf(QLatin1Char('-'));
-        if (dash < 0 || name.size() < dash + 8)
+        if (dash < 0 || name.size() != dash + 13)
             continue;
         const QString monthText = name.mid(dash + 1, 7);
         const QDate month = QDate::fromString(monthText, QStringLiteral("yyyy-MM"));
@@ -236,13 +237,52 @@ void UsageTracker::addAppSample(const QString &path, const QString &name,
 
 QVector<UsageTracker::AppUsage> UsageTracker::appUsageOverDays(int days) const
 {
-    QHash<QString, AppUsage> totals;
     const QDate today = QDate::currentDate();
-    const QDate from = today.addDays(-(qMax(1, days) - 1));
+    return appUsageBetween(today.addDays(1 - qMax(1, days)), today);
+}
 
-    for (auto it = m_appDays.constBegin(); it != m_appDays.constEnd(); ++it) {
-        const QDate date = QDate::fromString(it.key(), Qt::ISODate);
-        if (!date.isValid() || date < from || date > today)
+UsageTracker::Totals UsageTracker::totalsBetween(const QDate &first, const QDate &last) const
+{
+    Totals result;
+    for (QDate d = first; d.isValid() && d <= last; d = d.addDays(1)) {
+        const auto day = m_days.constFind(keyFor(d));
+        if (day == m_days.cend())
+            continue;
+        result.down += day->down;
+        result.up += day->up;
+        ++result.recordedDays;
+        if (day->down + day->up > result.peakBytes) {
+            result.peakBytes = day->down + day->up;
+            result.peakDate = d;
+        }
+    }
+    return result;
+}
+
+QVector<QDate> UsageTracker::recordedMonths() const
+{
+    const QDate today = QDate::currentDate();
+    QSet<QDate> months{monthStart(today)};
+    for (const DayUsage &day : m_days)
+        if (day.date <= today)
+            months.insert(monthStart(day.date));
+    for (auto it = m_appDays.cbegin(); it != m_appDays.cend(); ++it) {
+        const QDate d = QDate::fromString(it.key(), Qt::ISODate);
+        if (d <= today && !it.value().isEmpty())
+            months.insert(monthStart(d));
+    }
+    QVector<QDate> sorted = months.values();
+    std::sort(sorted.begin(), sorted.end(), std::greater<QDate>());
+    return sorted;
+}
+
+QVector<UsageTracker::AppUsage> UsageTracker::appUsageBetween(const QDate &first,
+                                                             const QDate &last) const
+{
+    QHash<QString, AppUsage> totals;
+    for (QDate d = first; d.isValid() && d <= last; d = d.addDays(1)) {
+        const auto it = m_appDays.constFind(keyFor(d));
+        if (it == m_appDays.cend())
             continue;
         for (const AppUsage &u : it.value()) {
             AppUsage &acc = totals[u.path];
@@ -316,25 +356,14 @@ void UsageTracker::load(const UsageConfig &config)
     m_liveDown = m_liveUp = 0;
     m_today = QDate::currentDate();
 
-    // The cycle can straddle a month boundary, so load every month it touches.
-    //
-    // The per-app history is loaded over the same window in the same pass: it is
-    // shown for the cycle and for the last 7 days, and 7 days can also straddle a
-    // month boundary, so the window is widened by a week when the cycle is shorter
-    // than that.
     const QDate start = cycleStartDate(config);
-    const QDate end = cycleEndDate(config);
-
     pruneOldMonths();
 
-    const QDate appFrom = qMin(start, QDate::currentDate().addDays(-6));
-    QDate cursor(appFrom.year(), appFrom.month(), 1);
-    const QDate lastMonth(end.year(), end.month(), 1);
-    int guard = 0;
-    while (cursor <= lastMonth && guard++ < 24) {
+    const QDate current = monthStart(m_today);
+    for (QDate cursor = current.addMonths(-kPreviousMonths); cursor <= current;
+         cursor = cursor.addMonths(1)) {
         loadMonth(cursor);
         loadAppsMonth(cursor);
-        cursor = cursor.addMonths(1);
     }
 
     // Seed the live counters from history, restricted to the active cycle.
@@ -372,7 +401,7 @@ void UsageTracker::loadMonth(const QDate &month)
         const QJsonObject o = v.toObject();
         const QDate date =
             QDate::fromString(o.value(QStringLiteral("date")).toString(), Qt::ISODate);
-        if (!date.isValid())
+        if (!date.isValid() || monthStart(date) != monthStart(month))
             continue;
         DayUsage u;
         u.date = date;

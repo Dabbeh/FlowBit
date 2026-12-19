@@ -45,6 +45,24 @@ public:
         return m_rate;
     }
 
+    // Reserve credit without blocking a shared packet sender. The caller can
+    // service another application and retry after the reported delay.
+    bool tryConsume(size_t packetLen, qint64 *waitMs)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        *waitMs = 0;
+        if (m_rate <= 0)
+            return true;
+        refillLocked();
+        const qint64 bytes = static_cast<qint64>(packetLen);
+        if (bytes <= m_tokens) {
+            m_tokens -= bytes;
+            return true;
+        }
+        *waitMs = std::max<qint64>(1, ((bytes - m_tokens) * 1000) / m_rate);
+        return false;
+    }
+
     // Blocks until the packet may be released. Returns false if `stopFlag` was
     // raised while waiting (the caller should still forward the packet).
     bool waitFor(size_t packetLen, const std::atomic<bool> &stopFlag,
@@ -126,9 +144,10 @@ private:
         if (m_rate > 0 && m_last.time_since_epoch().count() != 0) {
             const auto elapsedUs =
                 std::chrono::duration_cast<std::chrono::microseconds>(now - m_last).count();
-            m_tokens += (m_rate * elapsedUs) / 1000000;
-            if (m_tokens > m_burst)
-                m_tokens = m_burst;
+            const double credit = m_fractionalTokens + double(m_rate) * elapsedUs / 1000000.0;
+            const qint64 whole = static_cast<qint64>(std::min(credit, double(m_burst)));
+            m_tokens = std::min(m_burst, m_tokens + whole);
+            m_fractionalTokens = m_tokens == m_burst ? 0.0 : credit - whole;
         }
         m_last = now;
     }
@@ -142,6 +161,7 @@ private:
     qint64 m_rate = 0;
     qint64 m_burst = kMinBurstBytes;
     qint64 m_tokens = 0;
+    double m_fractionalTokens = 0.0;
     Clock::time_point m_last{};
 };
 

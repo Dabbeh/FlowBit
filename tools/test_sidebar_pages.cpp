@@ -149,7 +149,7 @@ int main(int argc, char *argv[])
             check(heading == QStringLiteral("Connections") && view,
                   QStringLiteral("Connections opens the dedicated traffic table"));
             const auto *table = view ? view->findChild<QTableWidget *>() : nullptr;
-            check(table && table->columnCount() == 6
+            check(table && table->columnCount() == 7
                       && table->horizontalHeaderItem(1)->text() == QStringLiteral("Remote IP")
                       && table->horizontalHeaderItem(4)->text() == QStringLiteral("Send")
                       && table->horizontalHeaderItem(5)->text() == QStringLiteral("Receive"),

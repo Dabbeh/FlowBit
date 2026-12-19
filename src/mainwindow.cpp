@@ -1092,7 +1092,7 @@ QWidget *MainWindow::buildStatisticsPage()
 {
     QWidget *outerBody = nullptr;
     QWidget *page = makePage(QStringLiteral("Statistics"),
-                             QStringLiteral("Data usage recorded by Flowbit."),
+                             QStringLiteral("Choose a month or review your current quota cycle."),
                              &outerBody);
     auto *outerLayout = qobject_cast<QVBoxLayout *>(outerBody->layout());
 
@@ -1117,7 +1117,22 @@ QWidget *MainWindow::buildStatisticsPage()
     layout->setSpacing(12);
     scroll->setWidget(body);
     net::ScrollBarAnimator::install(scroll);   // fades the handle in on hover
+    auto *periodRow = new QHBoxLayout;
+    m_statPeriod = new QComboBox(outerBody);
+    m_statPeriod->setAccessibleName(QStringLiteral("Statistics period"));
+    m_statPeriod->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_statPeriod->setMinimumWidth(185);
+    periodRow->addWidget(new QLabel(QStringLiteral("Show statistics for"), outerBody));
+    periodRow->addWidget(m_statPeriod);
+    periodRow->addStretch();
+    outerLayout->addLayout(periodRow);
     outerLayout->addWidget(scroll, 1);
+    connect(m_statPeriod, &QComboBox::currentIndexChanged, this, [this, scroll] {
+        m_appUsageShowAll = false;
+        refreshStatistics();
+        m_appUsageTable->scrollToTop();
+        scroll->verticalScrollBar()->setValue(0);
+    });
 
     const auto makeStat = [&](const QString &caption, QLabel **valueOut) {
         QFrame *card = makeCard(caption, body);
@@ -1129,6 +1144,19 @@ QWidget *MainWindow::buildStatisticsPage()
         *valueOut = value;
         return card;
     };
+
+    auto *monthly = new QGridLayout;
+    monthly->setSpacing(12);
+    monthly->addWidget(makeStat(QStringLiteral("Total usage"), &m_monthTotal), 0, 0);
+    monthly->addWidget(makeStat(QStringLiteral("Downloaded"), &m_monthDown), 0, 1);
+    monthly->addWidget(makeStat(QStringLiteral("Uploaded"), &m_monthUp), 0, 2);
+    monthly->addWidget(makeStat(QStringLiteral("Daily average"), &m_monthAverage), 1, 0);
+    monthly->addWidget(makeStat(QStringLiteral("Busiest day"), &m_monthPeak), 1, 1);
+    monthly->addWidget(makeStat(QStringLiteral("Top application"), &m_monthTop), 1, 2);
+    m_monthTop->setTextFormat(Qt::PlainText);
+    for (int column = 0; column < 3; ++column)
+        monthly->setColumnStretch(column, 1);
+    layout->addLayout(monthly);
 
     auto *row1 = new QHBoxLayout();
     row1->setSpacing(12);
@@ -1144,7 +1172,7 @@ QWidget *MainWindow::buildStatisticsPage()
     layout->addLayout(row2);
 
     {
-        QFrame *card = makeCard(QStringLiteral("Download / Upload Split"), body);
+        QFrame *card = makeCard(QStringLiteral("Cycle usage"), body);
         auto *cl = qobject_cast<QVBoxLayout *>(card->layout());
         m_statDownUp = new QLabel(QStringLiteral("\u2014"), card);
         m_statDownUp->setObjectName(QStringLiteral("statValue"));
@@ -1244,6 +1272,7 @@ QWidget *MainWindow::buildStatisticsPage()
 
     {
         QFrame *card = makeCard(QStringLiteral("Cycle Controls"), body);
+        m_cycleControls = card;
         auto *cl = qobject_cast<QVBoxLayout *>(card->layout());
         auto *note = new QLabel(
             QStringLiteral("The quota and cycle length are set on the Dashboard. Resetting "
@@ -2956,20 +2985,7 @@ void MainWindow::refreshStatistics()
 {
     const Settings settings = m_store->load();
 
-    // A day's totals, summed from the per-day records the tracker keeps.
-    const auto sumRange = [&](int days, quint64 *down, quint64 *up) {
-        *down = 0;
-        *up = 0;
-        const QVector<UsageTracker::DayUsage> cycle = m_usage->cycleDays(settings.usage);
-        const QDate today = QDate::currentDate();
-        const QDate from = today.addDays(-(days - 1));
-        for (const UsageTracker::DayUsage &d : cycle) {
-            if (d.date < from || d.date > today)
-                continue;
-            *down += d.down;
-            *up += d.up;
-        }
-    };
+    const QDate today = QDate::currentDate();
 
     const auto setCard = [&](QLabel *label, quint64 down, quint64 up) {
         if (!label)
@@ -2982,16 +2998,14 @@ void MainWindow::refreshStatistics()
                                 formatBytes(double(up))));
     };
 
-    quint64 dToday = 0, uToday = 0;
-    quint64 dWeek = 0, uWeek = 0;
-    sumRange(1, &dToday, &uToday);
-    sumRange(7, &dWeek, &uWeek);
+    const auto day = m_usage->totalsBetween(today, today);
+    const auto week = m_usage->totalsBetween(today.addDays(-6), today);
 
     const quint64 dCycle = m_usage->cycleDownBytes();
     const quint64 uCycle = m_usage->cycleUpBytes();
 
-    setCard(m_statToday, dToday, uToday);
-    setCard(m_statWeek, dWeek, uWeek);
+    setCard(m_statToday, day.down, day.up);
+    setCard(m_statWeek, week.down, week.up);
     setCard(m_statCycle, dCycle, uCycle);
 
     const quint64 quota = settings.usage.quotaBytes;
@@ -3004,36 +3018,66 @@ void MainWindow::refreshStatistics()
                                      : QStringLiteral("Quota reached"));
     }
 
-    // The cycle's overall split, with each direction as a share of the total so the
-    // proportions are readable without doing the arithmetic.
-    if (m_statDownUp) {
-        const quint64 total = dCycle + uCycle;
-        if (total == 0) {
-            m_statDownUp->setText(QStringLiteral("No traffic recorded this cycle yet."));
-        } else {
-            const double downPct = 100.0 * double(dCycle) / double(total);
-            m_statDownUp->setText(
-                QStringLiteral("\u2193 %1  (%2%)     \u2191 %3  (%4%)")
-                    .arg(formatBytes(double(dCycle)),
-                         QString::number(downPct, 'f', 0),
-                         formatBytes(double(uCycle)),
-                         QString::number(100.0 - downPct, 'f', 0)));
-        }
+    if (!m_statPeriod)
+        return;
+    const auto months = m_usage->recordedMonths();
+    bool changed = m_statPeriod->count() != months.size() + 1;
+    for (int i = 0; !changed && i < months.size(); ++i)
+        changed = m_statPeriod->itemData(i + 1).toDate() != months.at(i);
+    if (changed) {
+        const QSignalBlocker blocker(m_statPeriod);
+        const QDate previous = m_statPeriod->currentData().toDate();
+        m_statPeriod->clear();
+        m_statPeriod->addItem(QStringLiteral("Current cycle"));
+        for (const QDate &month : months)
+            m_statPeriod->addItem(month.toString(QStringLiteral("MMMM yyyy")), month);
+        m_statPeriod->setCurrentIndex(previous.isValid() ? months.indexOf(previous) + 1 : 0);
     }
 
-    // The per-application table, busiest first over the whole cycle.
+    const QDate month = m_statPeriod->currentData().toDate();
+    const QDate first = month.isValid() ? month : UsageTracker::cycleStartDate(settings.usage);
+    const QDate last = month.isValid() ? qMin(today, month.addMonths(1).addDays(-1)) : today;
+    const auto usage = m_usage->totalsBetween(first, last);
+    const quint64 total = usage.down + usage.up;
+    const auto apps = m_usage->appUsageBetween(first, last);
+    const bool monthly = month.isValid();
+    for (auto *value : {m_statToday, m_statWeek, m_statCycle, m_statQuota, m_statRemaining, m_statDownUp})
+        value->parentWidget()->setVisible(!monthly);
+    m_cycleControls->setVisible(!monthly);
+    for (auto *value : {m_monthTotal, m_monthDown, m_monthUp, m_monthAverage, m_monthPeak, m_monthTop})
+        value->parentWidget()->setVisible(monthly);
+    if (monthly) {
+        const QString unknown = QStringLiteral("No data");
+        m_monthTotal->setText(usage.recordedDays ? formatBytes(double(total)) : unknown);
+        m_monthDown->setText(usage.recordedDays ? formatBytes(double(usage.down)) : unknown);
+        m_monthUp->setText(usage.recordedDays ? formatBytes(double(usage.up)) : unknown);
+        m_monthAverage->setText(usage.recordedDays
+            ? QStringLiteral("%1\n%2 recorded %3")
+                  .arg(formatBytes(double(total) / usage.recordedDays)).arg(usage.recordedDays)
+                  .arg(usage.recordedDays == 1 ? QStringLiteral("day") : QStringLiteral("days"))
+            : unknown);
+        m_monthPeak->setText(usage.peakDate.isValid()
+            ? QStringLiteral("%1\n%2").arg(formatBytes(double(usage.peakBytes)),
+                                           usage.peakDate.toString(QStringLiteral("MMM d")))
+            : unknown);
+        QString top = unknown;
+        if (!apps.isEmpty()) {
+            const auto &app = apps.first();
+            const QString name = app.name.isEmpty() ? QFileInfo(app.path).fileName() : app.name;
+            top = QStringLiteral("%1\n%2").arg(name, formatBytes(double(app.total())));
+        }
+        m_monthTop->setText(top);
+    } else if (total) {
+        const int pct = qRound(100.0 * double(usage.down) / double(total));
+        m_statDownUp->setText(QStringLiteral("%1 total\n\u2193 %2  (%3%)     \u2191 %4  (%5%)")
+                                  .arg(formatBytes(double(total)), formatBytes(double(usage.down)))
+                                  .arg(pct).arg(formatBytes(double(usage.up))).arg(100 - pct));
+    } else {
+        m_statDownUp->setText(usage.recordedDays ? QStringLiteral("0 B total")
+                                                 : QStringLiteral("No device totals recorded."));
+    }
+
     if (m_appUsageTable) {
-        // The window is the CYCLE, not a fixed 30 days.
-        //
-        // The panel's own caption says "over the current cycle", and the remainder row below is
-        // computed against the cycle totals - so asking for a 30-day window made the two disagree
-        // whenever the cycle is not exactly 30 days: a shorter cycle included days from before it
-        // (row totals too large, remainder clamped to zero, real gap hidden), a longer one silently
-        // dropped days. Both windows are the cycle now.
-        const int cycleDays = qMax(1, UsageTracker::cycleStartDate(settings.usage)
-                                          .daysTo(QDate::currentDate())
-                                      + 1);
-        const QVector<UsageTracker::AppUsage> apps = m_usage->appUsageOverDays(cycleDays);
         // The toggle only makes sense when there is something hidden behind it.
         if (m_appUsageMore) {
             m_appUsageMore->setVisible(apps.size() > 10);
@@ -3058,10 +3102,8 @@ void MainWindow::refreshStatistics()
             attributedDown += a.down;
             attributedUp += a.up;
         }
-        const quint64 cycleDown = m_usage->cycleDownBytes();
-        const quint64 cycleUp = m_usage->cycleUpBytes();
-        const quint64 restDown = cycleDown > attributedDown ? cycleDown - attributedDown : 0;
-        const quint64 restUp = cycleUp > attributedUp ? cycleUp - attributedUp : 0;
+        const quint64 restDown = usage.down > attributedDown ? usage.down - attributedDown : 0;
+        const quint64 restUp = usage.up > attributedUp ? usage.up - attributedUp : 0;
         const quint64 rest = restDown + restUp;
         const bool hasRemainder = rest > (1u << 20);   // more than a megabyte is worth a row
 
@@ -3108,18 +3150,22 @@ void MainWindow::refreshStatistics()
                     it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
             }
         }
-        m_appUsageEmpty->setVisible(totalRows == 0);
+        m_appUsageEmpty->setText(QStringLiteral("No application data recorded for this period."));
+        m_appUsageEmpty->setVisible(shown == 0);
         m_appUsageTable->setVisible(totalRows > 0);
-        if (m_appUsageHint) {
+        m_appUsageHint->setVisible(shown > 0);
+        if (shown && monthly) {
+            m_appUsageHint->setText(QStringLiteral("%1  ·  Showing %2 of %3 apps by total usage")
+                                        .arg(m_statPeriod->currentText()).arg(shown).arg(apps.size()));
+        } else if (shown) {
+            const auto &top = apps.first();
+            m_appUsageHint->setTextFormat(Qt::PlainText);
             m_appUsageHint->setText(
-                shown == 0
-                    ? QStringLiteral(
-                          "No per-application history yet. Applications appear here once "
-                          "they transfer data while monitoring is running - open Show "
-                          "More on the Dashboard to start it.")
-                    : QStringLiteral("Recorded per application over the current cycle. "
-                                     "Showing %1 of %2.")
-                          .arg(shown).arg(apps.size()));
+                QStringLiteral("%1  ·  Most usage: %2 (%3)  ·  Showing %4 of %5")
+                    .arg(m_statPeriod->currentText(),
+                         top.name.isEmpty() ? QFileInfo(top.path).fileName() : top.name,
+                         formatBytes(double(top.total())))
+                    .arg(shown).arg(apps.size()));
         }
     }
 }

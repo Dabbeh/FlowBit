@@ -163,22 +163,104 @@ public:
         WINDIVERT_ADDRESS address;
         std::shared_ptr<Buckets> appBucket;
         bool applyBackgroundCap;
+        bool appCredit = false;
+        bool paced = false;
     };
 
-    struct BackgroundQueue {
+    struct AppPackets {
+        std::deque<BackgroundPacket> packets;
+        size_t bytes = 0;
+    };
+
+    struct PacketQueue {
         Pacer pacer{0};
         std::mutex mutex;
         std::condition_variable ready;
-        std::deque<BackgroundPacket> packets;
+        std::map<quint64, AppPackets> apps;
         size_t bytes = 0;
+        size_t packetCount = 0;
+        quint64 lastServed = 0;
         std::thread sender;
+
+        bool enqueue(quint64 owner, BackgroundPacket packet, const std::atomic<bool> &stop)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (stop.load())
+                return false;
+            constexpr size_t maxAppBytes = 256 * 1024;
+            constexpr size_t maxAppPackets = 256;
+            constexpr size_t maxBytes = 4 * 1024 * 1024;
+            constexpr size_t maxPackets = 4096;
+            const size_t length = packet.bytes.size();
+            if (bytes + length > maxBytes || packetCount >= maxPackets)
+                return true;
+            auto &app = apps[owner];
+            // Keep a saturated transfer's backlog separate from other apps.
+            if (app.bytes + length > maxAppBytes || app.packets.size() >= maxAppPackets)
+                return true;
+            app.packets.push_back(std::move(packet));
+            app.bytes += length;
+            bytes += length;
+            ++packetCount;
+            ready.notify_one();
+            return true;
+        }
+
+        bool takeReady(bool outbound, const std::atomic<bool> &stop, BackgroundPacket &packet)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            for (;;) {
+                ready.wait(lock, [&] { return stop.load() || !apps.empty(); });
+                if (apps.empty())
+                    return false;
+
+                qint64 retryMs = Pacer::kMaxSleepSliceMs;
+                auto app = apps.upper_bound(lastServed);
+                const size_t count = apps.size();
+                for (size_t index = 0; index < count; ++index) {
+                    if (app == apps.end())
+                        app = apps.begin();
+                    auto &front = app->second.packets.front();
+                    qint64 waitMs = 0;
+                    if (!stop.load() && !front.appCredit && front.appBucket) {
+                        Pacer &limit = outbound ? front.appBucket->up : front.appBucket->down;
+                        front.paced |= limit.rate() > 0;
+                        front.appCredit = limit.tryConsume(front.bytes.size(), &waitMs);
+                        if (!front.appCredit) {
+                            retryMs = std::min(retryMs, waitMs);
+                            ++app;
+                            continue;
+                        }
+                    }
+                    if (!stop.load() && front.applyBackgroundCap
+                        && !pacer.tryConsume(front.bytes.size(), &waitMs)) {
+                        retryMs = std::min(retryMs, waitMs);
+                        ++app;
+                        continue;
+                    }
+                    lastServed = app->first;
+                    packet = std::move(front);
+                    const size_t length = packet.bytes.size();
+                    app->second.packets.pop_front();
+                    app->second.bytes -= length;
+                    bytes -= length;
+                    --packetCount;
+                    if (app->second.packets.empty())
+                        apps.erase(app);
+                    return true;
+                }
+                // Recheck rates after edits or schedule changes, and wake early
+                // when another app supplies a packet that may already be ready.
+                ready.wait_for(lock, std::chrono::milliseconds(retryMs));
+            }
+        }
     };
 
     // Background credit is shared by all TCP connections in each direction.
     // The receive workers never wait on these buckets, so a bulk transfer
     // cannot hold up a gameplay packet waiting behind it.
-    BackgroundQueue backgroundIn;
-    BackgroundQueue backgroundOut;
+    PacketQueue backgroundIn;
+    PacketQueue backgroundOut;
     QSet<FlowTuple> backgroundTcp;
     quint64 priorityRuleId = 0;
     quint64 rulesRevision = 0;
@@ -935,36 +1017,22 @@ void AppLimitEngine::setEnabled(bool enabled)
                 impl->tupleOwner.clear();
             });
         }
-        // ---- network workers: one per direction, each pacing only ----------
-        //
-        // Splitting these is the fix for "a download limit also limits upload".
-        //
-        // The loop below paces inline - Pacer::waitFor blocks the calling thread until the
-        // packet has accrued credit, in slices of up to kMaxSleepSliceMs. With one loop
-        // serving both directions, every outbound packet queued behind an inbound packet
-        // that was waiting on the download bucket, so upload throughput collapsed to
-        // whatever the download cap allowed. Neither direction's rate was wrong; they were
-        // simply sharing one thread's timeline.
-        //
-        // With a handle and a thread each, an inbound wait can no longer delay outbound
-        // traffic: the upload bucket decides upload pacing and nothing else.
+        // Receivers classify and immediately forward unrestricted traffic.
+        // Separate senders release ready packets from each app's FIFO, so a
+        // low limit on one app never blocks another app's receive path.
         const auto startPacketWorker = [this, impl](bool outbound) {
             void *handle = outbound ? impl->netHandleOut : impl->netHandleIn;
             std::thread &slot = outbound ? impl->netThreadOut : impl->netThreadIn;
             auto &background = outbound ? impl->backgroundOut : impl->backgroundIn;
             const auto forward = [this, impl, outbound, handle](char *data, UINT length,
-                WINDIVERT_ADDRESS &address, const std::shared_ptr<Buckets> &bucket) {
-                if (bucket && !impl->stop.load()) {
-                    Pacer &pacer = outbound ? bucket->up : bucket->down;
-                    if (pacer.rate() > 0) {
-                        pacer.waitFor(length, impl->stop);
-                        if (outbound) {
-                            bucket->bytesUp.fetch_add(length);
-                            m_pacedUp.fetch_add(1);
-                        } else {
-                            bucket->bytesDown.fetch_add(length);
-                            m_pacedDown.fetch_add(1);
-                        }
+                WINDIVERT_ADDRESS &address, const std::shared_ptr<Buckets> &bucket, bool paced) {
+                if (paced && bucket && !impl->stop.load()) {
+                    if (outbound) {
+                        bucket->bytesUp.fetch_add(length);
+                        m_pacedUp.fetch_add(1);
+                    } else {
+                        bucket->bytesDown.fetch_add(length);
+                        m_pacedDown.fetch_add(1);
                     }
                 }
                 if (!injectOrCount(static_cast<HANDLE>(handle), data, length,
@@ -976,23 +1044,11 @@ void AppLimitEngine::setEnabled(bool enabled)
                 }
             };
 
-            background.sender = std::thread([impl, &background, forward] {
-                for (;;) {
-                    std::unique_lock<std::mutex> lock(background.mutex);
-                    background.ready.wait(lock, [&] {
-                        return impl->stop.load() || !background.packets.empty();
-                    });
-                    if (background.packets.empty())
-                        break;
-                    auto packet = std::move(background.packets.front());
-                    background.packets.pop_front();
-                    background.bytes -= packet.bytes.size();
-                    lock.unlock();
-
-                    if (packet.applyBackgroundCap && !impl->stop.load())
-                        background.pacer.waitFor(packet.bytes.size(), impl->stop);
+            background.sender = std::thread([impl, outbound, &background, forward] {
+                Impl::BackgroundPacket packet;
+                while (background.takeReady(outbound, impl->stop, packet)) {
                     forward(packet.bytes.data(), UINT(packet.bytes.size()), packet.address,
-                            packet.appBucket);
+                            packet.appBucket, packet.paced);
                 }
             });
 
@@ -1009,6 +1065,7 @@ void AppLimitEngine::setEnabled(bool enabled)
                     }
 
                     std::shared_ptr<Buckets> bucket;
+                    quint64 owner = 0;
                     bool backgroundCap = false;
                     bool queuePacket = false;
 
@@ -1049,38 +1106,21 @@ void AppLimitEngine::setEnabled(bool enabled)
                         }
 
                         QMutexLocker lock(&impl->mutex);
-                        const quint64 owner = tcp ? impl->tcpOwner.value(key)
-                                                  : impl->tupleOwner.value(key);
+                        owner = tcp ? impl->tcpOwner.value(key) : impl->tupleOwner.value(key);
                         bucket = impl->buckets.value(owner);
                         if (impl->priorityRuleId != 0) {
                             backgroundCap = tcp && payloadLen > 0 && !addr.Loopback
                                 && impl->backgroundTcp.contains(key) && background.pacer.rate() > 0;
-                            // Other explicit app caps also use the background worker
-                            // while gaming, so their waits cannot delay game packets.
-                            queuePacket = backgroundCap || (bucket && owner != impl->priorityRuleId
-                                && (outbound ? bucket->up : bucket->down).rate() > 0);
                         }
+                        queuePacket = backgroundCap || (bucket
+                            && (outbound ? bucket->up : bucket->down).rate() > 0);
                     }
 
-                    if (queuePacket) {
-                        std::lock_guard<std::mutex> lock(background.mutex);
-                        if (!impl->stop.load()) {
-                            // Bound the backlog under saturation. Excess background
-                            // packets are dropped so TCP backs off without filling
-                            // the queue used by gameplay traffic.
-                            constexpr size_t maxBytes = 256 * 1024;
-                            constexpr size_t maxPackets = 256;
-                            if (background.bytes + recvLen <= maxBytes
-                                && background.packets.size() < maxPackets) {
-                                background.packets.push_back({{buffer.begin(), buffer.begin() + recvLen},
-                                    addr, std::move(bucket), backgroundCap});
-                                background.bytes += recvLen;
-                                background.ready.notify_one();
-                            }
-                            continue;
-                        }
+                    if (queuePacket && background.enqueue(owner, {{buffer.begin(), buffer.begin() + recvLen},
+                            addr, bucket, backgroundCap}, impl->stop)) {
+                        continue;
                     }
-                    forward(buffer.data(), recvLen, addr, bucket);
+                    forward(buffer.data(), recvLen, addr, bucket, false);
                 }
             });
         };

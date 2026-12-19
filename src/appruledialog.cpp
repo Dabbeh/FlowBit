@@ -244,6 +244,7 @@ void AppRuleDialog::buildUi()
     searchRow->addWidget(m_search, 1);
 
     auto *browse = new QPushButton(QStringLiteral("Browse..."), pickerBox);
+    browse->setAutoDefault(false);
     browse->setCursor(Qt::PointingHandCursor);
     browse->setToolTip(QStringLiteral(
         "Choose an executable that does not appear in the list above"));
@@ -335,12 +336,14 @@ void AppRuleDialog::buildUi()
     buttons->addStretch(1);
 
     auto *cancel = new QPushButton(QStringLiteral("Cancel"), this);
+    cancel->setAutoDefault(false);
     cancel->setObjectName(QStringLiteral("ghost"));
     cancel->setCursor(Qt::PointingHandCursor);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     buttons->addWidget(cancel);
 
     m_ok = new QPushButton(m_isNew ? QStringLiteral("Add") : QStringLiteral("Save"), this);
+    m_ok->setDefault(true);
     m_ok->setCursor(Qt::PointingHandCursor);
     connect(m_ok, &QPushButton::clicked, this, &AppRuleDialog::applyAndAccept);
     buttons->addWidget(m_ok);

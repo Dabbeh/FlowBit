@@ -2,6 +2,8 @@
 
 #include "applimitengine.h"
 #include "appnames.h"
+#include "processactions.h"
+#include "processmenu.h"
 #include "theme.h"
 
 #include <QApplication>
@@ -139,20 +141,6 @@ SocketOwners readOwners()
     return owners;
 }
 
-QString executableName(DWORD pid)
-{
-    if (!pid)
-        return {};
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process)
-        return {};
-    wchar_t path[MAX_PATH * 4];
-    DWORD length = DWORD(std::size(path));
-    const bool found = QueryFullProcessImageNameW(process, 0, path, &length);
-    CloseHandle(process);
-    return found ? QFileInfo(QString::fromWCharArray(path, int(length))).fileName() : QString{};
-}
-
 } // namespace
 
 class ConnectionsPage::Capture {
@@ -165,6 +153,7 @@ public:
         bool udp;
         Bytes bytes;
         qint64 lastSeen;
+        ProcessIdentity process;
     };
 
     struct Snapshot {
@@ -303,9 +292,11 @@ private:
 };
 
 ConnectionsPage::ConnectionsPage(QWidget *parent)
-    : QWidget(parent), m_capture(std::make_unique<Capture>(this)), m_filter(new QLineEdit(this)),
+    : QWidget(parent), m_capture(std::make_unique<Capture>(this)),
+      m_filter(new QLineEdit(this)),
       m_status(new QLabel(this)), m_table(new QTableWidget(this))
 {
+    ProcessActions::shared();
     setObjectName(QStringLiteral("connectionsView"));
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -321,9 +312,10 @@ ConnectionsPage::ConnectionsPage(QWidget *parent)
     m_status->setObjectName(QStringLiteral("sub"));
     m_status->setWordWrap(true);
     layout->addWidget(m_status);
-    m_table->setColumnCount(6);
+    m_table->setColumnCount(7);
     m_table->setHorizontalHeaderLabels({QStringLiteral("Application"), QStringLiteral("Remote IP"),
-        QStringLiteral("Port"), QStringLiteral("Protocol"), QStringLiteral("Send"), QStringLiteral("Receive")});
+        QStringLiteral("Port"), QStringLiteral("Protocol"), QStringLiteral("Send"), QStringLiteral("Receive"),
+        QStringLiteral("PID")});
     for (int column : {4, 5})
         m_table->horizontalHeaderItem(column)->setToolTip(QStringLiteral("Payload bytes per second"));
     m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -337,6 +329,8 @@ ConnectionsPage::ConnectionsPage(QWidget *parent)
     m_table->setColumnWidth(3, 65);
     m_table->setColumnWidth(4, 92);
     m_table->setColumnWidth(5, 92);
+    m_table->setColumnWidth(6, 70);
+    m_table->setToolTip(QStringLiteral("Click a connection for process actions."));
     layout->addWidget(m_table, 1);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, [this, copy] {
         copy->setEnabled(!m_table->selectedItems().isEmpty());
@@ -346,6 +340,11 @@ ConnectionsPage::ConnectionsPage(QWidget *parent)
             QApplication::clipboard()->setText(item->text());
     });
     connect(m_filter, &QLineEdit::textChanged, this, &ConnectionsPage::renderRows);
+    connect(m_table, &QTableWidget::cellClicked, this, [this](int row, int) { showProcessMenu(row); });
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_table, &QWidget::customContextMenuRequested, this, [this](const QPoint &point) {
+        showProcessMenu(m_table->rowAt(point.y()));
+    });
     // Let the main window's initial driver readiness check finish first.
     QMetaObject::invokeMethod(this, [this] { m_capture->start(); }, Qt::QueuedConnection);
 }
@@ -362,11 +361,24 @@ void ConnectionsPage::showEvent(QShowEvent *event)
         m_capture->start();
 }
 
+void ConnectionsPage::showProcessMenu(int row)
+{
+    const auto *item = m_table->item(row, 0);
+    const auto *remote = m_table->item(row, 1);
+    if (!item || !remote)
+        return;
+    const auto process = item->data(Qt::UserRole).value<ProcessIdentity>();
+    const QString app = item->text();
+    const QString address = remote->text();
+    m_table->selectRow(row);
+    net::showProcessMenu(this, {process}, app, address);
+}
+
 void ConnectionsPage::Capture::updatePeers(QHash<QString, Peer> &peers,
                                             const QHash<FlowTuple, Bytes> &traffic, qint64 now)
 {
     for (auto it = peers.begin(); it != peers.end();) {
-        if (now - it->lastSeen > kRecentMs) {
+        if (now - it->lastSeen > kRecentMs && !ProcessActions::shared().isSuspended(it->process)) {
             it = peers.erase(it);
         } else {
             it->bytes = {};
@@ -375,7 +387,7 @@ void ConnectionsPage::Capture::updatePeers(QHash<QString, Peer> &peers,
     }
     if (!traffic.isEmpty()) {
         const SocketOwners owners = readOwners();
-        QHash<DWORD, QString> names;
+        QHash<DWORD, ProcessIdentity> processes;
         for (auto it = traffic.cbegin(); it != traffic.cend(); ++it) {
             const auto &flow = it.key();
             wchar_t address[INET6_ADDRSTRLEN]{};
@@ -383,11 +395,12 @@ void ConnectionsPage::Capture::updatePeers(QHash<QString, Peer> &peers,
                 continue;
             const QString remote = QString::fromWCharArray(address);
             const DWORD pid = owners.owner(flow);
-            if (!names.contains(pid))
-                names.insert(pid, executableName(pid));
-            const QString exe = names.value(pid);
-            const QString key = QStringLiteral("%1|%2|%3|%4|%5")
-                .arg(exe.toLower()).arg(exe.isEmpty() ? pid : 0).arg(flow.protocol)
+            if (!processes.contains(pid))
+                processes.insert(pid, ProcessActions::identify(pid));
+            const auto process = processes.value(pid);
+            const QString exe = QFileInfo(process.path).fileName();
+            const QString key = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                .arg(exe.toLower()).arg(pid).arg(process.created).arg(flow.protocol)
                 .arg(remote).arg(flow.remotePort);
             auto peer = peers.find(key);
             if (peer == peers.end()) {
@@ -396,7 +409,8 @@ void ConnectionsPage::Capture::updatePeers(QHash<QString, Peer> &peers,
                 const QString app = !exe.isEmpty() ? friendlyAppName(exe)
                     : pid ? QStringLiteral("PID %1").arg(pid) : QStringLiteral("Unknown app");
                 peer = peers.insert(key, {exe, app, remote, flow.remotePort,
-                    flow.protocol == IPPROTO_UDP, {}, now});
+                    flow.protocol == IPPROTO_UDP, {}, now, process});
+                peer->process.pid = pid;
             }
             peer->lastSeen = now;
             peer->bytes.sent += it->sent;
@@ -415,6 +429,7 @@ void ConnectionsPage::renderRows()
         if (it->address.contains(filter, Qt::CaseInsensitive)
             || it->app.contains(filter, Qt::CaseInsensitive)
             || it->executable.contains(filter, Qt::CaseInsensitive)
+            || QString::number(it->process.pid).contains(filter)
             || (it->udp ? QStringLiteral("UDP") : QStringLiteral("TCP")).contains(filter, Qt::CaseInsensitive))
             keys.append(it.key());
     }
@@ -466,7 +481,8 @@ void ConnectionsPage::renderRows()
         const QStringList values{peer.app, peer.address, QString::number(peer.port),
             peer.udp ? QStringLiteral("UDP") : QStringLiteral("TCP"),
             theme::formatBytesPerSec(peer.bytes.sent / snapshot.intervalSeconds),
-            theme::formatBytesPerSec(peer.bytes.received / snapshot.intervalSeconds)};
+            theme::formatBytesPerSec(peer.bytes.received / snapshot.intervalSeconds),
+            peer.process.pid ? QString::number(peer.process.pid) : QStringLiteral("—")};
         for (int col = 0; col < values.size(); ++col) {
             auto *item = m_table->item(row, col);
             if (!item) {
@@ -478,6 +494,8 @@ void ConnectionsPage::renderRows()
                 item->setToolTip(item->text());
             }
         }
+        m_table->item(row, 0)->setData(Qt::UserRole, QVariant::fromValue(peer.process));
+        m_table->item(row, 0)->setToolTip(peer.process.path);
     }
     if (orderChanged) {
         const qsizetype selectedRow = keys.indexOf(selectedKey);
